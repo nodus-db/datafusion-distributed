@@ -61,7 +61,8 @@ pub(crate) fn decode(kind: &str, message: &str, payload: &[u8]) -> Option<DataFu
     if kind.is_empty() {
         return None;
     }
-    (CODEC.get()?).decode(kind, message, payload)
+    let codec = CODEC.get()?;
+    (codec.decode)(kind, message, payload)
 }
 
 #[cfg(test)]
