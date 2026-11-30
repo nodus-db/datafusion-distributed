@@ -18,6 +18,8 @@ mod worker_resolver;
 
 #[cfg(feature = "grpc")]
 pub use arrow_ipc::CompressionType;
+#[cfg(feature = "grpc")]
+pub use protocol::grpc::{register_external_codec, ExternalCodec, ExternalDecoder, ExternalEncoder};
 pub use coordinator::DistributedExec;
 pub use distributed_ext::{DistributedExt, DistributedGetterExt};
 pub use distributed_planner::{

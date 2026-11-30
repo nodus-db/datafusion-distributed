@@ -1,5 +1,7 @@
 mod channel_resolver;
 mod errors;
+
+pub use errors::{register_external_codec, ExternalCodec, ExternalDecoder, ExternalEncoder};
 mod generated;
 mod metrics_proto;
 mod observability;

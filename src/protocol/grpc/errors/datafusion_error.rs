@@ -14,7 +14,7 @@ use std::sync::Arc;
 pub struct DataFusionErrorProto {
     #[prost(
         oneof = "DataFusionErrorInnerProto",
-        tags = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19"
+        tags = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20"
     )]
     pub inner: Option<DataFusionErrorInnerProto>,
 }
@@ -59,6 +59,23 @@ pub enum DataFusionErrorInnerProto {
     Collection(DataFusionCollectionErrorProto),
     #[prost(message, boxed, tag = "19")]
     Shared(Box<DataFusionErrorProto>),
+    /// An `External` failure whose owner registered a typed codec: the message is unchanged, and
+    /// `kind` + `payload` let the consumer rebuild the typed error. Absent for every error the
+    /// encoder does not claim, so those keep travelling as tag 14.
+    #[prost(message, tag = "20")]
+    TypedExternal(ExternalErrorProto),
+}
+
+/// A typed `External` failure (see `typed_external`): the kind is a stable, versioned tag chosen
+/// by the error's owner; the payload is opaque to this crate and versioned by its owner.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExternalErrorProto {
+    #[prost(string, tag = "1")]
+    pub message: String,
+    #[prost(string, tag = "2")]
+    pub kind: String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub payload: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -140,8 +157,17 @@ impl DataFusionErrorProto {
             DataFusionError::ResourcesExhausted(msg) => DataFusionErrorProto {
                 inner: Some(DataFusionErrorInnerProto::ResourceExhausted(msg.clone())),
             },
-            DataFusionError::External(err) => DataFusionErrorProto {
-                inner: Some(DataFusionErrorInnerProto::External(err.to_string())),
+            DataFusionError::External(err) => match super::typed_external::encode(err.as_ref()) {
+                Some((kind, payload)) => DataFusionErrorProto {
+                    inner: Some(DataFusionErrorInnerProto::TypedExternal(ExternalErrorProto {
+                        message: err.to_string(),
+                        kind,
+                        payload,
+                    })),
+                },
+                None => DataFusionErrorProto {
+                    inner: Some(DataFusionErrorInnerProto::External(err.to_string())),
+                },
             },
             DataFusionError::Context(ctx, err) => DataFusionErrorProto {
                 inner: Some(DataFusionErrorInnerProto::Context(
@@ -255,6 +281,15 @@ impl DataFusionErrorProto {
                 DataFusionError::External(Box::new(DistributedDataFusionGenericError {
                     message: generic.clone(),
                 }))
+            }
+            DataFusionErrorInnerProto::TypedExternal(typed) => {
+                super::typed_external::decode(&typed.kind, &typed.message, &typed.payload)
+                    .unwrap_or_else(|| {
+                        // No codec for this kind in this process: keep the message, invent nothing.
+                        DataFusionError::External(Box::new(DistributedDataFusionGenericError {
+                            message: typed.message.clone(),
+                        }))
+                    })
             }
             DataFusionErrorInnerProto::Context(err) => DataFusionError::Context(
                 err.ctx.clone(),

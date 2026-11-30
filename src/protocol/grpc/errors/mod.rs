@@ -8,6 +8,8 @@ use std::borrow::Borrow;
 
 use super::errors::datafusion_error::DataFusionErrorProto;
 
+pub use typed_external::{register_external_codec, ExternalCodec, ExternalDecoder, ExternalEncoder};
+
 mod arrow_error;
 mod datafusion_error;
 mod io_error;
@@ -15,6 +17,7 @@ mod objectstore_error;
 mod parquet_error;
 mod parser_error;
 mod schema_error;
+mod typed_external;
 
 /// Encodes a [DataFusionError] into a [tonic::Status] error. The produced error is suitable
 /// to be sent over the wire and decoded by the receiving end, recovering the original
