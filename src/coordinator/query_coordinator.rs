@@ -151,10 +151,22 @@ impl<'a> StageCoordinator<'a> {
             task_number: task_i,
         };
 
+        // A plan for a remote worker is encoded here, before anything is dispatched, so that an
+        // encode error fails `send_plan_task` itself and with it the query, before the head stage
+        // runs. Encoded inside the task below, the error was joined only when the query drained,
+        // after the stage's readers had waited out the worker's plan timeout for a plan that never
+        // came, and the reader's timeout was the error the query returned.
+        let local_worker =
+            LocalWorkerContext::from_ctx(self.task_ctx).filter(|lw| lw.self_url == url);
+        let plan = match local_worker {
+            Some(_) => MaybeEncoded::Decoded(specialized),
+            None => MaybeEncoded::Encoded(encode_execution_plan(specialized, self.task_ctx)?),
+        };
+
         let set_plan_request = SetPlanRequest {
             task_key,
             task_count: self.task_count,
-            plan: MaybeEncoded::Decoded(specialized),
+            plan,
             work_unit_feed_declarations,
             target_worker_url: url.clone(),
             query_start_time_ns: self.metrics.instantiation_time,
@@ -190,12 +202,12 @@ impl<'a> StageCoordinator<'a> {
         self.join_set.lock().unwrap().spawn(async move {
             let start = Instant::now();
 
-            let mut client = match LocalWorkerContext::from_ctx(&task_ctx) {
-                Some(lw) if lw.self_url == url => {
+            let mut client = match local_worker {
+                Some(lw) => {
                     metrics.local_coordinator_channels.add(1);
                     Ok(lw.to_worker_channel())
                 }
-                _ => {
+                None => {
                     metrics.remote_coordinator_channels.add(1);
                     let ch_resolver = get_distributed_channel_resolver(task_ctx.as_ref());
                     ch_resolver.get_worker_client_for_url(&url).await
