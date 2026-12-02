@@ -407,9 +407,11 @@ fn build_flight_data_stream(
 
 /// [DistributedConfig::max_message_bytes]: `batch` split by rows into slices of at most `max`
 /// bytes of data each (`ArrayData::get_slice_memory_size`, the bytes the slice itself covers),
-/// halving until every slice fits. A single row above `max` cannot be split: the stream fails
-/// with `ResourcesExhausted` instead of sending a message its consumer did not plan for. `0`
-/// sends the batch as it is.
+/// halving until every slice fits. Each half is garbage collected before it is measured: a slice
+/// of a view or dictionary array keeps all of its source's buffers (they would be encoded whole,
+/// and `get_slice_memory_size` counts them whole), so only a compacted slice shrinks with its
+/// rows. A single row above `max` cannot be split: the stream fails with `ResourcesExhausted`
+/// instead of sending a message its consumer did not plan for. `0` sends the batch as it is.
 fn split_to_message_bytes(
     batch: RecordBatch,
     max: usize,
@@ -433,8 +435,8 @@ fn split_to_message_bytes(
         } else {
             // The second half is pushed first so the first half is sent first: row order holds.
             let half = rows / 2;
-            pending.push(batch.slice(half, rows - half));
-            pending.push(batch.slice(0, half));
+            pending.push(garbage_collect_arrays(batch.slice(half, rows - half))?);
+            pending.push(garbage_collect_arrays(batch.slice(0, half))?);
         }
     }
     Ok(out)
@@ -477,7 +479,7 @@ fn garbage_collect_arrays(
 #[cfg(test)]
 mod tests {
     use super::split_to_message_bytes;
-    use datafusion::arrow::array::{Array, Int64Array, StringArray};
+    use datafusion::arrow::array::{Array, Int64Array, StringArray, StringViewArray};
     use datafusion::arrow::compute::concat_batches;
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::common::DataFusionError;
@@ -499,6 +501,19 @@ mod tests {
         .unwrap()
     }
 
+    /// `wide`, with the payload as a `Utf8View`: every row of a slice shares one set of buffers.
+    fn wide_view(rows: usize, payload: usize) -> RecordBatch {
+        let view = StringViewArray::from_iter_values((0..rows).map(|_| "x".repeat(payload)));
+        RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(0..rows as i64)) as _,
+            ),
+            ("payload", Arc::new(view) as _),
+        ])
+        .unwrap()
+    }
+
     fn slice_bytes(batch: &RecordBatch) -> usize {
         batch
             .columns()
@@ -510,6 +525,18 @@ mod tests {
     #[test]
     fn a_batch_is_split_into_slices_under_the_bound_in_row_order() {
         let batch = wide(1000, 1024);
+        let max = 64 * 1024;
+        let parts = split_to_message_bytes(batch.clone(), max).unwrap();
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|part| slice_bytes(part) <= max));
+        assert_eq!(concat_batches(&batch.schema(), &parts).unwrap(), batch);
+    }
+
+    /// A `Utf8View` payload (what a parquet scan produces) keeps one set of data buffers across
+    /// every slice: the split must compact each half, or no half ever gets smaller.
+    #[test]
+    fn a_view_column_is_split_under_the_bound_too() {
+        let batch = wide_view(1000, 1024);
         let max = 64 * 1024;
         let parts = split_to_message_bytes(batch.clone(), max).unwrap();
         assert!(parts.len() > 1);
