@@ -143,3 +143,70 @@ impl Worker {
         self.task_data_entries.entry_count() as usize
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn new_key() -> TaskKey {
+        TaskKey {
+            query_id: Uuid::new_v4(),
+            stage_id: 0,
+            task_number: 0,
+        }
+    }
+
+    /// Waits until the removals spawned by dropped guards have run: on the test's current-thread
+    /// runtime they are its only tasks (the test body is not one).
+    async fn settle() {
+        let metrics = Handle::current().metrics();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while metrics.num_alive_tasks() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the spawned removals finish within 5 s");
+    }
+
+    async fn is_cached(entries: &TaskDataEntries, key: TaskKey, guard: &TaskEntryGuard) -> bool {
+        entries
+            .get(&key)
+            .await
+            .is_some_and(|cached| Arc::ptr_eq(&cached, &guard.entry))
+    }
+
+    #[tokio::test]
+    async fn an_unset_entry_taken_while_its_last_holder_lets_go_stays_cached() {
+        let entries = Arc::new(TaskDataEntries::builder().build());
+        let key = new_key();
+
+        let first = TaskEntryGuard::get(&entries, key).await;
+        // The removal `first` spawns runs once this test yields, after `second` took the entry.
+        drop(first);
+        let second = TaskEntryGuard::get(&entries, key).await;
+        settle().await;
+
+        assert!(
+            is_cached(&entries, key, &second).await,
+            "a request waits on an entry that is no longer cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unset_entry_leaves_the_cache_with_its_last_holder() {
+        let entries = Arc::new(TaskDataEntries::builder().build());
+        let key = new_key();
+
+        let first = TaskEntryGuard::get(&entries, key).await;
+        let second = TaskEntryGuard::get(&entries, key).await;
+        drop(first);
+        settle().await;
+        assert!(is_cached(&entries, key, &second).await);
+
+        drop(second);
+        settle().await;
+        assert!(entries.get(&key).await.is_none());
+    }
+}
