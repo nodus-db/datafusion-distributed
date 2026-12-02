@@ -12,7 +12,9 @@ mod tests {
     };
     use datafusion_distributed::test_utils::localhost::start_localhost_context;
     use datafusion_distributed::test_utils::parquet::register_parquet_tables;
-    use datafusion_distributed::{DistributedExt, WorkerQueryContext};
+    use datafusion_distributed::{
+        DefaultSessionBuilder, DistributedExt, WorkerQueryContext, display_plan_ascii,
+    };
     use datafusion_proto::physical_plan::{
         PhysicalExtensionCodec, PhysicalProtoConverterExtension,
     };
@@ -22,6 +24,7 @@ mod tests {
     use std::error::Error;
     use std::fmt::Formatter;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     #[tokio::test]
     async fn test_error_propagation() -> Result<(), Box<dyn Error>> {
@@ -64,6 +67,158 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// A stage plan that cannot be encoded fails the query at once with the encoder's own error,
+    /// and leaves no task on any worker: the stage below it, already dispatched, is torn down.
+    /// Before, the encode error was joined only when the query drained, so the query waited for
+    /// the reading worker's plan timeout (10 s) and returned that timeout instead. The static
+    /// planner is used because its plan names the stages up front; the dynamic planner dispatches
+    /// through the same `StageCoordinator::send_plan_task`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unencodable_stage_fails_fast_with_its_encode_error() -> Result<(), Box<dyn Error>> {
+        let (mut ctx, _guard, workers) = start_localhost_context(3, DefaultSessionBuilder).await;
+        ctx.set_distributed_user_codec(UnencodableExecCodec);
+        ctx.set_distributed_dynamic_task_count(false)?;
+
+        let query = r#"SELECT count(*), "RainToday" FROM weather GROUP BY "RainToday""#;
+        register_parquet_tables(&ctx).await?;
+        let plan = ctx.sql(query).await?.create_physical_plan().await?;
+
+        // Stage 2 reads Stage 1 through the shuffle; wrapping the shuffle makes Stage 2 the one that
+        // cannot be encoded, after Stage 1 was already sent to its workers.
+        let plan = plan
+            .transform_up(|plan| {
+                if plan.name() == "NetworkShuffleExec" {
+                    return Ok(Transformed::yes(
+                        Arc::new(UnencodableExec::new(plan)) as Arc<dyn ExecutionPlan>
+                    ));
+                }
+                Ok(Transformed::no(plan))
+            })?
+            .data;
+        let shown = display_plan_ascii(plan.as_ref(), false);
+        assert!(
+            shown.contains("Stage 2") && shown.contains("UnencodableExec"),
+            "{shown}"
+        );
+
+        let start = Instant::now();
+        let Err(err) = execute_stream(plan, ctx.task_ctx())?
+            .try_collect::<Vec<_>>()
+            .await
+        else {
+            panic!("an unencodable stage must fail the query")
+        };
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(err.find_root(), DataFusionError::Internal(m) if m.contains(UNENCODABLE)),
+            "the query must fail with the encode error, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the query must fail before any plan wait times out, took {elapsed:?}"
+        );
+
+        let start = Instant::now();
+        loop {
+            let mut tasks = 0;
+            for worker in &workers {
+                tasks += worker.tasks_running().await;
+            }
+            if tasks == 0 {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{tasks} worker tasks still held 5 s after the query failed"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
+    const UNENCODABLE: &str = "UnencodableExec has no wire form";
+
+    /// Runs its child unchanged; its codec refuses to encode it.
+    #[derive(Debug)]
+    struct UnencodableExec {
+        child: Arc<dyn ExecutionPlan>,
+    }
+
+    impl UnencodableExec {
+        fn new(child: Arc<dyn ExecutionPlan>) -> Self {
+            Self { child }
+        }
+    }
+
+    impl DisplayAs for UnencodableExec {
+        fn fmt_as(&self, _: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
+            write!(f, "UnencodableExec")
+        }
+    }
+
+    impl ExecutionPlan for UnencodableExec {
+        fn name(&self) -> &str {
+            "UnencodableExec"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            self.child.properties()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.child]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(
+                &Arc<dyn PhysicalExpr>,
+            ) -> datafusion::common::Result<TreeNodeRecursion>,
+        ) -> datafusion::common::Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(UnencodableExec::new(children[0].clone())))
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            context: Arc<TaskContext>,
+        ) -> datafusion::common::Result<SendableRecordBatchStream> {
+            self.child.execute(partition, context)
+        }
+    }
+
+    #[derive(Debug)]
+    struct UnencodableExecCodec;
+
+    impl PhysicalExtensionCodec for UnencodableExecCodec {
+        fn try_decode(
+            &self,
+            _buf: &[u8],
+            _inputs: &[Arc<dyn ExecutionPlan>],
+            _ctx: &TaskContext,
+            _proto_converter: &dyn PhysicalProtoConverterExtension,
+        ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+            Err(proto_error(UNENCODABLE))
+        }
+
+        fn try_encode(
+            &self,
+            _node: Arc<dyn ExecutionPlan>,
+            _buf: &mut Vec<u8>,
+            _proto_converter: &dyn PhysicalProtoConverterExtension,
+        ) -> datafusion::common::Result<()> {
+            Err(DataFusionError::NotImplemented(UNENCODABLE.to_string()))
+        }
     }
 
     /// A custom execution plan that wraps a child but always throws an error.
