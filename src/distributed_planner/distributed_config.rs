@@ -59,6 +59,15 @@ extensions_options! {
         /// budget will still be admitted (otherwise we would livelock), so the actual peak per
         /// connection is `worker_connection_buffer_budget_bytes + max_message_size`.
         pub worker_connection_buffer_budget_bytes: usize, default = 64 * 1024 * 1024
+        /// Upper bound, in bytes of data, of one batch a worker sends over a network boundary.
+        /// A larger batch is split by rows into slices that fit (exact slice bytes, before the
+        /// Flight encoder). A single row larger than the bound cannot be split, and the producer
+        /// fails its stream with `ResourcesExhausted` rather than send a message its consumer did
+        /// not plan for. With it, the exchange memory of a connection is bounded by
+        /// `worker_connection_buffer_budget_bytes + max_message_bytes` on the consumer, and by
+        /// three messages per served partition on the producer (two queued, one in flight).
+        /// Set to 0 (the default) to send batches as they come.
+        pub max_message_bytes: usize, default = 0
         /// Calculates the task count of the different stages at execution time, based on runtime
         /// information collected by sampling at the head of the stages.
         ///

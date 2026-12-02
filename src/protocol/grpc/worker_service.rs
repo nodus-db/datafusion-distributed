@@ -154,10 +154,11 @@ impl pb::worker_service_server::WorkerService for Worker {
                 "Unknown compression type {v}"
             )))?,
         };
+        let max_msg = d_cfg.max_message_bytes;
         let mut flight_streams = Vec::with_capacity(arrow_streams.len());
         for (partition, arrow_stream) in partition_range.zip(arrow_streams) {
             let flight_stream =
-                build_flight_data_stream(arrow_stream, compression)?.map(move |msg| {
+                build_flight_data_stream(arrow_stream, compression, max_msg)?.map(move |msg| {
                     // For each FlightData produced by this stream, mark it with the appropriate
                     // partition. This stream will be merged with several others from other partitions,
                     // so marking it with the original partition allows it to be deconstructed into
@@ -363,6 +364,7 @@ fn missing(field: &'static str) -> impl FnOnce() -> Status {
 fn build_flight_data_stream(
     stream: SendableRecordBatchStream,
     compression_type: Option<CompressionType>,
+    max_message_bytes: usize,
 ) -> datafusion::common::Result<FlightDataEncoder, Status> {
     let stream = FlightDataEncoderBuilder::new()
         .with_options(
@@ -380,22 +382,62 @@ fn build_flight_data_stream(
         // Note that we do garbage collection of unused dictionary values above, so we are not sending
         // unused dictionary values over the wire.
         .with_dictionary_handling(DictionaryHandling::Resend)
-        // Set max flight data size to unlimited.
-        // This requires servers and clients to also be configured to handle unlimited sizes.
-        // Using unlimited sizes avoids splitting RecordBatches into multiple FlightData messages,
-        // which could add significant overhead for large RecordBatches.
-        // The only reason to split them really is if the client/server are configured with a message size limit,
-        // which mainly makes sense in a public network scenario where you want to avoid DoS attacks.
-        // Since all of our Arrow Flight communication happens within trusted data plane networks,
-        // we can safely use unlimited sizes here.
+        // The encoder's own split stays off (unlimited): it divides a batch by the average size
+        // of its rows over the batch's whole underlying buffers, which is no bound on any one
+        // message. [DistributedConfig::max_message_bytes] is applied before it instead, by
+        // `split_to_message_bytes`, on the exact bytes of each slice.
         .with_max_flight_data_size(usize::MAX)
         .build(
             stream
                 // Apply garbage collection of dictionary and view arrays before sending over the network
                 .and_then(|rb| std::future::ready(garbage_collect_arrays(rb)))
+                .map(move |rb| {
+                    futures::stream::iter(
+                        match rb.and_then(|rb| split_to_message_bytes(rb, max_message_bytes)) {
+                            Ok(parts) => parts.into_iter().map(Ok).collect::<Vec<_>>(),
+                            Err(err) => vec![Err(err)],
+                        },
+                    )
+                })
+                .flatten()
                 .map_err(|err| FlightError::Tonic(Box::new(datafusion_error_to_tonic_status(err)))),
         );
     Ok(stream)
+}
+
+/// [DistributedConfig::max_message_bytes]: `batch` split by rows into slices of at most `max`
+/// bytes of data each (`ArrayData::get_slice_memory_size`, the bytes the slice itself covers),
+/// halving until every slice fits. A single row above `max` cannot be split: the stream fails
+/// with `ResourcesExhausted` instead of sending a message its consumer did not plan for. `0`
+/// sends the batch as it is.
+fn split_to_message_bytes(
+    batch: RecordBatch,
+    max: usize,
+) -> datafusion::common::Result<Vec<RecordBatch>, DataFusionError> {
+    if max == 0 {
+        return Ok(vec![batch]);
+    }
+    let mut out = Vec::new();
+    let mut pending = vec![batch];
+    while let Some(batch) = pending.pop() {
+        let bytes = batch.columns().iter().try_fold(0usize, |sum, column| {
+            Ok::<_, DataFusionError>(sum.saturating_add(column.to_data().get_slice_memory_size()?))
+        })?;
+        let rows = batch.num_rows();
+        if bytes <= max || rows == 0 {
+            out.push(batch);
+        } else if rows == 1 {
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "a row of {bytes} bytes is larger than this exchange's {max} byte message bound"
+            )));
+        } else {
+            // The second half is pushed first so the first half is sent first: row order holds.
+            let half = rows / 2;
+            pending.push(batch.slice(half, rows - half));
+            pending.push(batch.slice(0, half));
+        }
+    }
+    Ok(out)
 }
 
 /// Garbage collects values sub-arrays.
@@ -430,4 +472,70 @@ fn garbage_collect_arrays(
         arrays,
         &RecordBatchOptions::new().with_row_count(Some(row_count)),
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_to_message_bytes;
+    use datafusion::arrow::array::{Array, Int64Array, StringArray};
+    use datafusion::arrow::compute::concat_batches;
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::DataFusionError;
+    use std::sync::Arc;
+
+    fn wide(rows: usize, payload: usize) -> RecordBatch {
+        RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(0..rows as i64)) as _,
+            ),
+            (
+                "payload",
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|_| "x".repeat(payload)),
+                )) as _,
+            ),
+        ])
+        .unwrap()
+    }
+
+    fn slice_bytes(batch: &RecordBatch) -> usize {
+        batch
+            .columns()
+            .iter()
+            .map(|column| column.to_data().get_slice_memory_size().unwrap())
+            .sum()
+    }
+
+    #[test]
+    fn a_batch_is_split_into_slices_under_the_bound_in_row_order() {
+        let batch = wide(1000, 1024);
+        let max = 64 * 1024;
+        let parts = split_to_message_bytes(batch.clone(), max).unwrap();
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|part| slice_bytes(part) <= max));
+        assert_eq!(concat_batches(&batch.schema(), &parts).unwrap(), batch);
+    }
+
+    #[test]
+    fn no_bound_and_a_fitting_batch_are_sent_whole() {
+        let batch = wide(10, 16);
+        assert_eq!(
+            split_to_message_bytes(batch.clone(), 0).unwrap(),
+            vec![batch.clone()]
+        );
+        assert_eq!(
+            split_to_message_bytes(batch.clone(), usize::MAX).unwrap(),
+            vec![batch]
+        );
+    }
+
+    #[test]
+    fn a_row_above_the_bound_is_resources_exhausted() {
+        let err = split_to_message_bytes(wide(4, 4096), 1024).unwrap_err();
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "{err:?}"
+        );
+    }
 }
