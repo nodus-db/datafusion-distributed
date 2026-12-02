@@ -186,7 +186,13 @@ impl Worker {
                     );
                 }
             }
-            task_data_entries.invalidate(&key).await
+            task_data_entries.invalidate(&key).await;
+            // Moka keeps an invalidated value referenced from its pending write log until the next
+            // housekeeping pass, which only another cache operation triggers. Without draining it,
+            // the last task of a query keeps its plan, session (memory pool) and open streams to
+            // other workers alive until an unrelated query touches this worker.
+            drop(task_data);
+            task_data_entries.run_pending_tasks().await;
         });
 
         let load_info_stream = FuturesUnordered::from_iter(load_info_rxs)
