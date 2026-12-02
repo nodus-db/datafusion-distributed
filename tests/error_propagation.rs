@@ -141,15 +141,31 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_plan_send_failure_after_dispatch_fails_fast_with_its_cause()
     -> Result<(), Box<dyn Error>> {
+        a_refused_plan_fails_fast(false).await
+    }
+
+    /// The same with the dynamic task count planner. It dispatches each stage while it plans the
+    /// next one and samples the stage's load meanwhile; a refused send ends that stage's sample
+    /// stream, planning goes on, and the failure is reported once the head stage runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plan_send_failure_with_dynamic_task_count_fails_fast_with_its_cause()
+    -> Result<(), Box<dyn Error>> {
+        a_refused_plan_fails_fast(true).await
+    }
+
+    async fn a_refused_plan_fails_fast(dynamic_task_count: bool) -> Result<(), Box<dyn Error>> {
         let (mut ctx, _guard, workers) = start_localhost_context(3, DefaultSessionBuilder).await;
         ctx.set_distributed_channel_resolver(RefusingChannelResolver::default());
-        ctx.set_distributed_dynamic_task_count(false)?;
+        ctx.set_distributed_dynamic_task_count(dynamic_task_count)?;
 
         let query = r#"SELECT count(*), "RainToday" FROM weather GROUP BY "RainToday""#;
         register_parquet_tables(&ctx).await?;
         let plan = ctx.sql(query).await?.create_physical_plan().await?;
-        let shown = display_plan_ascii(plan.as_ref(), false);
-        assert!(shown.contains("Stage 2"), "{shown}");
+        // The dynamic planner places its stages only at execution.
+        if !dynamic_task_count {
+            let shown = display_plan_ascii(plan.as_ref(), false);
+            assert!(shown.contains("Stage 2"), "{shown}");
+        }
 
         let start = Instant::now();
         let Err(err) = execute_stream(plan, ctx.task_ctx())?
