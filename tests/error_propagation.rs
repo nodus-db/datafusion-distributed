@@ -1,30 +1,39 @@
 #[cfg(all(feature = "integration", test))]
 mod tests {
+    use async_trait::async_trait;
+    use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
     use datafusion::error::DataFusionError;
     use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
     use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
     use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use datafusion::physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
         execute_stream,
     };
+    use datafusion_distributed::grpc::DefaultChannelResolver;
     use datafusion_distributed::test_utils::localhost::start_localhost_context;
     use datafusion_distributed::test_utils::parquet::register_parquet_tables;
     use datafusion_distributed::{
-        DefaultSessionBuilder, DistributedExt, WorkerQueryContext, display_plan_ascii,
+        ChannelResolver, CoordinatorToWorkerMsg, DefaultSessionBuilder, DistributedExt,
+        ExecuteTaskRequest, GetWorkerInfoRequest, GetWorkerInfoResponse, SetPlanRequest, Worker,
+        WorkerChannel, WorkerQueryContext, WorkerToCoordinatorMsg, display_plan_ascii,
     };
     use datafusion_proto::physical_plan::{
         PhysicalExtensionCodec, PhysicalProtoConverterExtension,
     };
     use datafusion_proto::protobuf::proto_error;
+    use futures::stream::BoxStream;
     use futures::{TryStreamExt, stream};
+    use http::HeaderMap;
     use prost::Message;
     use std::error::Error;
     use std::fmt::Formatter;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+    use url::Url;
 
     #[tokio::test]
     async fn test_error_propagation() -> Result<(), Box<dyn Error>> {
@@ -121,14 +130,58 @@ mod tests {
             "the query must fail before any plan wait times out, took {elapsed:?}"
         );
 
+        assert_no_worker_tasks_within_5s(&workers).await;
+        Ok(())
+    }
+
+    /// A plan send that fails after it was dispatched (the worker refused the plan request) fails
+    /// the query at once with the send's own error, and leaves no task on any worker. Before, the
+    /// failed send was joined only when the query drained, so the query waited for the reading
+    /// worker's plan timeout (10 s) and returned that timeout instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plan_send_failure_after_dispatch_fails_fast_with_its_cause()
+    -> Result<(), Box<dyn Error>> {
+        let (mut ctx, _guard, workers) = start_localhost_context(3, DefaultSessionBuilder).await;
+        ctx.set_distributed_channel_resolver(RefusingChannelResolver::default());
+        ctx.set_distributed_dynamic_task_count(false)?;
+
+        let query = r#"SELECT count(*), "RainToday" FROM weather GROUP BY "RainToday""#;
+        register_parquet_tables(&ctx).await?;
+        let plan = ctx.sql(query).await?.create_physical_plan().await?;
+        let shown = display_plan_ascii(plan.as_ref(), false);
+        assert!(shown.contains("Stage 2"), "{shown}");
+
+        let start = Instant::now();
+        let Err(err) = execute_stream(plan, ctx.task_ctx())?
+            .try_collect::<Vec<_>>()
+            .await
+        else {
+            panic!("a refused plan must fail the query")
+        };
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(err.find_root(), DataFusionError::ResourcesExhausted(m) if m == REFUSED),
+            "the query must fail with the send's error, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the query must fail before any plan wait times out, took {elapsed:?}"
+        );
+
+        assert_no_worker_tasks_within_5s(&workers).await;
+        Ok(())
+    }
+
+    async fn assert_no_worker_tasks_within_5s(workers: &[Worker]) {
         let start = Instant::now();
         loop {
             let mut tasks = 0;
-            for worker in &workers {
+            for worker in workers {
                 tasks += worker.tasks_running().await;
             }
             if tasks == 0 {
-                break;
+                return;
             }
             assert!(
                 start.elapsed() < Duration::from_secs(5),
@@ -136,7 +189,64 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        Ok(())
+    }
+
+    const REFUSED: &str = "the worker refused the plan";
+
+    /// Hands out the real workers' channels, except that every plan sent over a remote one is
+    /// refused once the send is under way, as by a worker that rejects the plan request.
+    #[derive(Default)]
+    struct RefusingChannelResolver(DefaultChannelResolver);
+
+    #[async_trait]
+    impl ChannelResolver for RefusingChannelResolver {
+        async fn get_worker_client_for_url(
+            &self,
+            url: &Url,
+        ) -> Result<Box<dyn WorkerChannel>, DataFusionError> {
+            Ok(Box::new(RefusingChannel(
+                self.0.get_worker_client_for_url(url).await?,
+            )))
+        }
+    }
+
+    struct RefusingChannel(Box<dyn WorkerChannel>);
+
+    #[async_trait]
+    impl WorkerChannel for RefusingChannel {
+        async fn coordinator_channel(
+            &mut self,
+            _headers: HeaderMap,
+            _set_plan_request: SetPlanRequest,
+            _c2w_stream: BoxStream<'static, CoordinatorToWorkerMsg>,
+            _metrics: ExecutionPlanMetricsSet,
+            _task_ctx: &Arc<TaskContext>,
+        ) -> datafusion::common::Result<
+            BoxStream<'static, datafusion::common::Result<WorkerToCoordinatorMsg>>,
+        > {
+            Err(DataFusionError::ResourcesExhausted(REFUSED.to_string()))
+        }
+
+        async fn execute_task(
+            &mut self,
+            headers: HeaderMap,
+            request: ExecuteTaskRequest,
+            metrics: ExecutionPlanMetricsSet,
+            task_ctx: &Arc<TaskContext>,
+        ) -> datafusion::common::Result<
+            Vec<BoxStream<'static, datafusion::common::Result<RecordBatch>>>,
+        > {
+            self.0
+                .execute_task(headers, request, metrics, task_ctx)
+                .await
+        }
+
+        async fn get_worker_info(
+            &mut self,
+            request: GetWorkerInfoRequest,
+        ) -> datafusion::common::Result<GetWorkerInfoResponse> {
+            self.0.get_worker_info(request).await
+        }
     }
 
     const UNENCODABLE: &str = "UnencodableExec has no wire form";
