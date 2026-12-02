@@ -10,7 +10,7 @@ use crate::{
     SetPlanRequest, TaskData, TaskMetrics, Worker, WorkerQueryContext, WorkerToCoordinatorMsg,
 };
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DataFusionError, Result, exec_datafusion_err};
+use datafusion::common::{DataFusionError, HashSet, Result, exec_datafusion_err};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionConfig;
@@ -41,6 +41,7 @@ impl Worker {
 
         let (metrics_tx, metrics_rx) = oneshot::channel();
         let mut load_info_rxs = vec![];
+        let mut added_by_rewrite = None;
 
         let task_data = || async {
             let mut cfg = SessionConfig::default()
@@ -75,12 +76,20 @@ impl Worker {
 
             let task_ctx = session_state.task_ctx();
             let plan = request.plan.decode(&task_ctx)?;
+            let d_ctx = DistributedTaskContext {
+                task_index: key.task_number,
+                task_count: request.task_count,
+            };
+            let decoded = collect_metrics.then(|| pre_order(&plan, d_ctx));
 
             let ev = WorkerPlanRewriteEvent {
                 plan,
                 session_config: session_state.config(),
             };
             let plan = WorkerPlanRewriteHandlers::handle(ev)?.plan;
+            if let Some(decoded) = decoded {
+                added_by_rewrite = nodes_added_by_rewrite(&decoded, &pre_order(&plan, d_ctx));
+            }
             load_info_rxs =
                 SamplerExec::kick_off_first_sampler(Arc::clone(&plan), Arc::clone(&task_ctx))?;
 
@@ -166,7 +175,13 @@ impl Worker {
                 let task_data_metrics = &task_data.task_data_metrics;
                 task_data_metrics.mark_execution_finished();
                 if let Some(metrics_tx) = metrics_tx {
-                    send_metrics_via_channel(metrics_tx, plan, d_ctx, task_data_metrics);
+                    send_metrics_via_channel(
+                        metrics_tx,
+                        plan,
+                        d_ctx,
+                        added_by_rewrite.as_ref(),
+                        task_data_metrics,
+                    );
                 }
             }
             task_data_entries.invalidate(&key).await
@@ -198,22 +213,130 @@ impl Worker {
 }
 
 /// Collects metrics from the plan in pre-order traversal order and sends them via the
-/// coordinator channel oneshot.
+/// coordinator channel oneshot. The nodes a worker plan-rewrite handler added are left out; with
+/// no `added_by_rewrite` (the rewrite could not be aligned) no node metrics are sent at all.
 fn send_metrics_via_channel(
     metrics_tx: Sender<TaskMetrics>,
     plan: &Arc<dyn ExecutionPlan>,
     dt_ctx: DistributedTaskContext,
+    added_by_rewrite: Option<&HashSet<usize>>,
     task_data_metrics: &Arc<TaskDataMetrics>,
 ) {
     let mut pre_order_plan_metrics = vec![];
-    let _ = plan.apply_with_dt_ctx(dt_ctx, |node, _| {
-        pre_order_plan_metrics.push(node.metrics().unwrap_or_default());
-        Ok(TreeNodeRecursion::Continue)
-    });
+    if let Some(added) = added_by_rewrite {
+        let _ = plan.apply_with_dt_ctx(dt_ctx, |node, _| {
+            if !added.contains(&node_address(node)) {
+                pre_order_plan_metrics.push(node.metrics().unwrap_or_default());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+    }
 
     // Ignore send errors — the coordinator channel may have been dropped (e.g. query cancelled).
     let _ = metrics_tx.send(TaskMetrics {
         pre_order_plan_metrics,
         task_metrics: task_data_metrics.to_metrics_set(),
     });
+}
+
+/// The nodes of `plan`, in the pre-order the metrics are shipped and assigned in.
+fn pre_order(
+    plan: &Arc<dyn ExecutionPlan>,
+    d_ctx: DistributedTaskContext,
+) -> Vec<Arc<dyn ExecutionPlan>> {
+    let mut nodes = vec![];
+    let _ = plan.apply_with_dt_ctx(d_ctx, |node, _| {
+        nodes.push(Arc::clone(node));
+        Ok(TreeNodeRecursion::Continue)
+    });
+    nodes
+}
+
+fn node_address(node: &Arc<dyn ExecutionPlan>) -> usize {
+    Arc::as_ptr(node) as *const () as usize
+}
+
+/// The addresses of the nodes the worker plan-rewrite handlers added to the decoded plan.
+///
+/// The coordinator assigns the shipped metrics sets to its own stage plan's nodes by pre-order
+/// position, and that plan never went through the worker's rewrite handlers (the engine wraps
+/// each stage in a `SpillExec`). So the worker ships one set per decoded node: the decoded
+/// pre-order must embed into the rewritten one by node name in exactly one way, and the
+/// rewritten nodes outside that embedding are the added ones. `None` when there is no such
+/// embedding or more than one.
+fn nodes_added_by_rewrite(
+    decoded: &[Arc<dyn ExecutionPlan>],
+    rewritten: &[Arc<dyn ExecutionPlan>],
+) -> Option<HashSet<usize>> {
+    let decoded: Vec<&str> = decoded.iter().map(|node| node.name()).collect();
+    let names: Vec<&str> = rewritten.iter().map(|node| node.name()).collect();
+    let kept = unique_embedding(&decoded, &names)?;
+    let added = rewritten
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| kept.binary_search(i).is_err())
+        .map(|(_, node)| node_address(node))
+        .collect();
+    Some(added)
+}
+
+/// The positions in `rewritten` that `decoded` maps onto, if `decoded` is a subsequence of
+/// `rewritten` in exactly one way. The leftmost and the rightmost greedy embeddings bound every
+/// embedding position by position, so they are equal exactly when the embedding is unique.
+fn unique_embedding(decoded: &[&str], rewritten: &[&str]) -> Option<Vec<usize>> {
+    let mut left = Vec::with_capacity(decoded.len());
+    for (i, name) in rewritten.iter().enumerate() {
+        if left.len() < decoded.len() && decoded[left.len()] == *name {
+            left.push(i);
+        }
+    }
+    let mut right = Vec::with_capacity(decoded.len());
+    for (i, name) in rewritten.iter().enumerate().rev() {
+        if right.len() < decoded.len() && decoded[decoded.len() - 1 - right.len()] == *name {
+            right.push(i);
+        }
+    }
+    right.reverse();
+    (left.len() == decoded.len() && left == right).then_some(left)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unique_embedding;
+
+    #[test]
+    fn a_node_added_at_the_root_or_under_the_head_is_the_only_one_left_out() {
+        let decoded = ["AggregateExec", "ProjectionExec", "DataSourceExec"];
+        let at_root = [
+            "SpillExec",
+            "AggregateExec",
+            "ProjectionExec",
+            "DataSourceExec",
+        ];
+        assert_eq!(unique_embedding(&decoded, &at_root), Some(vec![1, 2, 3]));
+
+        let decoded = ["RepartitionExec", "AggregateExec", "DataSourceExec"];
+        let under_head = [
+            "RepartitionExec",
+            "SpillExec",
+            "AggregateExec",
+            "DataSourceExec",
+        ];
+        assert_eq!(unique_embedding(&decoded, &under_head), Some(vec![0, 2, 3]));
+
+        assert_eq!(unique_embedding(&decoded, &decoded), Some(vec![0, 1, 2]));
+    }
+
+    #[test]
+    fn an_ambiguous_or_missing_node_is_refused() {
+        // An added ProjectionExec next to a decoded one: either could be the added node.
+        let decoded = ["ProjectionExec", "DataSourceExec"];
+        let doubled = ["ProjectionExec", "ProjectionExec", "DataSourceExec"];
+        assert_eq!(unique_embedding(&decoded, &doubled), None);
+
+        // A decoded node the rewrite replaced or removed.
+        let replaced = ["FilterExec", "DataSourceExec"];
+        assert_eq!(unique_embedding(&decoded, &replaced), None);
+        assert_eq!(unique_embedding(&decoded, &["DataSourceExec"]), None);
+    }
 }
