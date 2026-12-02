@@ -6,13 +6,15 @@ use crate::work_unit_feed::{RemoteWorkUnitFeedRegistry, set_work_unit_received_t
 use crate::worker::task_data::TaskDataMetrics;
 use crate::worker::worker_service::TaskEntryGuard;
 use crate::{
-    CoordinatorToWorkerMsg, DistributedConfig, DistributedExt, DistributedTaskContext,
-    SetPlanRequest, TaskData, TaskMetrics, Worker, WorkerQueryContext, WorkerToCoordinatorMsg,
+    BroadcastExec, CoordinatorToWorkerMsg, DistributedConfig, DistributedExt,
+    DistributedTaskContext, SetPlanRequest, TaskData, TaskMetrics, Worker, WorkerQueryContext,
+    WorkerToCoordinatorMsg,
 };
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, HashSet, Result, exec_datafusion_err};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::prelude::SessionConfig;
 use futures::stream::{BoxStream, FuturesUnordered};
 use futures::{FutureExt, StreamExt, TryStreamExt};
@@ -263,14 +265,21 @@ fn node_address(node: &Arc<dyn ExecutionPlan>) -> usize {
 /// each stage in a `SpillExec`). So the worker ships one set per decoded node: the decoded
 /// pre-order must embed into the rewritten one by node name in exactly one way, and the
 /// rewritten nodes outside that embedding are the added ones. `None` when there is no such
-/// embedding or more than one.
+/// embedding or more than one, or when a node was added above a decoded producer head: at
+/// execution [crate::ProducerHead] replaces only a root head, so the old head would stay below
+/// the new one and ship one set more than the coordinator's plan has nodes.
 fn nodes_added_by_rewrite(
     decoded: &[Arc<dyn ExecutionPlan>],
     rewritten: &[Arc<dyn ExecutionPlan>],
 ) -> Option<HashSet<usize>> {
-    let decoded: Vec<&str> = decoded.iter().map(|node| node.name()).collect();
-    let names: Vec<&str> = rewritten.iter().map(|node| node.name()).collect();
-    let kept = unique_embedding(&decoded, &names)?;
+    let names: Vec<&str> = decoded.iter().map(|node| node.name()).collect();
+    let rewritten_names: Vec<&str> = rewritten.iter().map(|node| node.name()).collect();
+    let kept = unique_embedding(&names, &rewritten_names)?;
+    let is_head =
+        |node: &Arc<dyn ExecutionPlan>| node.is::<RepartitionExec>() || node.is::<BroadcastExec>();
+    if decoded.first().is_some_and(is_head) && kept.first() != Some(&0) {
+        return None;
+    }
     let added = rewritten
         .iter()
         .enumerate()
@@ -302,7 +311,34 @@ fn unique_embedding(decoded: &[&str], rewritten: &[&str]) -> Option<Vec<usize>> 
 
 #[cfg(test)]
 mod tests {
-    use super::unique_embedding;
+    use super::{node_address, nodes_added_by_rewrite, unique_embedding};
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::common::HashSet;
+    use datafusion::physical_expr::Partitioning;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::coop::CooperativeExec;
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_node_added_above_a_producer_head_is_refused() {
+        let leaf: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+        let head: Arc<dyn ExecutionPlan> = Arc::new(
+            RepartitionExec::try_new(Arc::clone(&leaf), Partitioning::RoundRobinBatch(2)).unwrap(),
+        );
+        let added: Arc<dyn ExecutionPlan> = Arc::new(CooperativeExec::new(Arc::clone(&leaf)));
+        let decoded = [Arc::clone(&head), Arc::clone(&leaf)];
+
+        // Above the head: ProducerHead would keep the old head under the new one.
+        let above = [Arc::clone(&added), Arc::clone(&head), Arc::clone(&leaf)];
+        assert_eq!(nodes_added_by_rewrite(&decoded, &above), None);
+
+        // Under the head, as the engine's spill wrap does.
+        let under = [Arc::clone(&head), Arc::clone(&added), Arc::clone(&leaf)];
+        let expected: HashSet<_> = [node_address(&added)].into_iter().collect();
+        assert_eq!(nodes_added_by_rewrite(&decoded, &under), Some(expected));
+    }
 
     #[test]
     fn a_node_added_at_the_root_or_under_the_head_is_the_only_one_left_out() {
