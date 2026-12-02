@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -12,6 +13,8 @@ use tokio::sync::watch;
 pub struct SingleWriteMultiRead<T: Clone> {
     tx: watch::Sender<Option<T>>,
     rx: watch::Receiver<Option<T>>,
+    /// Requests holding this, counted by `TaskEntryGuard`.
+    holders: AtomicUsize,
 }
 
 impl<T: Clone> Default for SingleWriteMultiRead<T> {
@@ -42,7 +45,21 @@ impl std::error::Error for SingleWriteMultiReadError {}
 impl<T: Clone> SingleWriteMultiRead<T> {
     pub(crate) fn new() -> Self {
         let (tx, rx) = watch::channel(None);
-        Self { tx, rx }
+        Self {
+            tx,
+            rx,
+            holders: AtomicUsize::new(0),
+        }
+    }
+
+    /// Counts one more holder.
+    pub(crate) fn hold(&self) {
+        self.holders.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Uncounts one holder, returning how many are left.
+    pub(crate) fn release(&self) -> usize {
+        self.holders.fetch_sub(1, Ordering::Relaxed) - 1
     }
 
     /// Write the value. Only the first call is meaningful;

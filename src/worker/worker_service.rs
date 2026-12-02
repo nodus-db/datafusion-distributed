@@ -4,7 +4,9 @@ use crate::{DefaultSessionBuilder, TaskData, TaskKey};
 use datafusion::common::DataFusionError;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use moka::future::Cache;
+use moka::ops::compute::Op;
 use std::borrow::Cow;
+use std::future::ready;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -16,9 +18,16 @@ pub(crate) type ResultTaskData = Result<TaskData, Arc<DataFusionError>>;
 pub(crate) type TaskDataEntries = Cache<TaskKey, Arc<SingleWriteMultiRead<ResultTaskData>>>;
 
 /// A task's entry, held by one request handler (the coordinator setting the plan, or a reader
-/// waiting for it). Dropped while the plan is still unset and with no other holder, it removes
-/// the entry from the cache: the request went away (its query failed or was cancelled) or gave
-/// up waiting, and nothing else would remove the entry before the cache's idle timeout.
+/// waiting for it). The last holder to let go of an entry whose plan was never set removes it from
+/// the cache: its requests went away (their query failed or was cancelled) or gave up waiting, and
+/// nothing else would remove the entry before the cache's idle timeout.
+///
+/// Taking an entry counts a holder and letting go of it uncounts one; both run as moka compute
+/// operations on the entry's key, which moka serializes per key, and a removal happens only in the
+/// operation that uncounts the last holder. A request that takes the entry before that operation is
+/// counted, so the entry is kept; one that takes it after gets a new entry. So no request ever waits
+/// on an entry that is no longer cached. A holder that is never uncounted (its guard dropped outside
+/// a runtime, or its `get` cancelled mid-way) only leaves the entry to the idle timeout.
 pub(crate) struct TaskEntryGuard {
     entries: Arc<TaskDataEntries>,
     key: TaskKey,
@@ -27,7 +36,25 @@ pub(crate) struct TaskEntryGuard {
 
 impl TaskEntryGuard {
     pub(crate) async fn get(entries: &Arc<TaskDataEntries>, key: TaskKey) -> Self {
-        let entry = entries.get_with(key, async { Default::default() }).await;
+        let entry = entries
+            .entry(key)
+            .and_compute_with(|current| {
+                ready(match current {
+                    Some(current) => {
+                        current.value().hold();
+                        Op::Nop
+                    }
+                    None => {
+                        let entry = Arc::<SingleWriteMultiRead<_>>::default();
+                        entry.hold();
+                        Op::Put(entry)
+                    }
+                })
+            })
+            .await
+            .into_entry()
+            .expect("a kept or put entry is returned")
+            .into_value();
         Self {
             entries: Arc::clone(entries),
             key,
@@ -38,18 +65,29 @@ impl TaskEntryGuard {
 
 impl Drop for TaskEntryGuard {
     fn drop(&mut self) {
-        // Only the cache and this guard may hold an entry this removes. ponytail: two holders
-        // dropping at the same instant each still see the other, and the entry then waits out the
-        // idle timeout; a request that gets the entry between this check and the removal waits on
-        // an entry no longer cached, and times out. Upgrade: moka `and_compute_with`, `Arc::ptr_eq`.
-        if self.entry.is_set() || Arc::strong_count(&self.entry) > 2 {
+        // A set entry stays until the coordinator's stream ends or the idle timeout.
+        if self.entry.is_set() {
             return;
         }
         // Outside any runtime the worker is shutting down, and its cache with it.
-        if let Ok(rt) = Handle::try_current() {
-            let (entries, key) = (Arc::clone(&self.entries), self.key);
-            rt.spawn(async move { entries.invalidate(&key).await });
-        }
+        let Ok(rt) = Handle::try_current() else {
+            return;
+        };
+        let (entries, key, entry) = (Arc::clone(&self.entries), self.key, Arc::clone(&self.entry));
+        rt.spawn(async move {
+            entries
+                .entry(key)
+                .and_compute_with(|current| {
+                    // Another entry under the key (or none) means ours already left the cache.
+                    let unused = current.is_some_and(|current| {
+                        Arc::ptr_eq(current.value(), &entry)
+                            && current.value().release() == 0
+                            && !entry.is_set()
+                    });
+                    ready(if unused { Op::Remove } else { Op::Nop })
+                })
+                .await;
+        });
     }
 }
 
