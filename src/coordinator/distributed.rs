@@ -7,7 +7,7 @@ use crate::distributed_planner::NetworkBoundaryExt;
 use crate::{DistributedConfig, TaskKey};
 use datafusion::common::internal_datafusion_err;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{Result, exec_err};
+use datafusion::common::{DataFusionError, Result, exec_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr_common::metrics::MetricsSet;
@@ -17,6 +17,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use futures::StreamExt;
 use std::fmt::Formatter;
 use std::sync::{Arc, Mutex};
+use tokio::task::JoinError;
 
 /// [ExecutionPlan] that executes the inner plan in distributed mode.
 /// Before executing it, two modifications are lazily performed on the plan:
@@ -232,14 +233,28 @@ impl ExecutionPlan for DistributedExec {
                 .expect("poisoned lock")
                 .replace(Arc::clone(&result.head_stage));
             let mut stream = result.head_stage.execute(partition, context)?;
-            while let Some(msg) = stream.next().await {
-                if tx.send(msg).await.is_err() {
-                    break; // channel closed
+            // The background tasks (plan sends, WorkUnit feeds) are watched while the head stage
+            // runs: one that fails, such as a plan the worker refused, fails the query now with
+            // its own error. Joined only at the end, its error came after the stage's readers had
+            // waited out the worker's plan timeout for a plan that never came, and the query
+            // returned the reader's timeout instead.
+            let mut background = query_coordinator.take_pending_tasks();
+            loop {
+                tokio::select! {
+                    msg = stream.next() => {
+                        let Some(msg) = msg else { break };
+                        if tx.send(msg).await.is_err() {
+                            break; // channel closed
+                        }
+                    }
+                    Some(joined) = background.join_next() => task_result(joined)?,
                 }
             }
             drop(tx);
             drop(guard);
-            query_coordinator.drain_pending_tasks().await?;
+            while let Some(joined) = background.join_next().await {
+                task_result(joined)?;
+            }
             Ok(())
         });
 
@@ -249,4 +264,9 @@ impl ExecutionPlan for DistributedExec {
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
     }
+}
+
+/// A background task's own result; one that panicked or was aborted is an error too.
+fn task_result(joined: std::result::Result<Result<()>, JoinError>) -> Result<()> {
+    joined.map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
 }

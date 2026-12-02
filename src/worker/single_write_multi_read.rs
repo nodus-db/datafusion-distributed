@@ -62,6 +62,11 @@ impl<T: Clone> SingleWriteMultiRead<T> {
         Ok(())
     }
 
+    /// Whether a writer has placed a value.
+    pub(crate) fn is_set(&self) -> bool {
+        self.rx.borrow().is_some()
+    }
+
     /// Reads the current value, if any, not waiting for it to be set by a writer.
     #[cfg(feature = "grpc")]
     pub(crate) fn read_now(&self) -> Option<T> {

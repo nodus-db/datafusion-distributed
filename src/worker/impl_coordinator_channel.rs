@@ -4,11 +4,10 @@ use crate::execution_plans::SamplerExec;
 use crate::protocol::LocalWorkerContext;
 use crate::work_unit_feed::{RemoteWorkUnitFeedRegistry, set_work_unit_received_time};
 use crate::worker::task_data::TaskDataMetrics;
-use crate::worker::worker_service::TaskDataEntries;
+use crate::worker::worker_service::TaskEntryGuard;
 use crate::{
     CoordinatorToWorkerMsg, DistributedConfig, DistributedExt, DistributedTaskContext,
-    SetPlanRequest, TaskData, TaskKey, TaskMetrics, Worker, WorkerQueryContext,
-    WorkerToCoordinatorMsg,
+    SetPlanRequest, TaskData, TaskMetrics, Worker, WorkerQueryContext, WorkerToCoordinatorMsg,
 };
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, exec_datafusion_err};
@@ -19,7 +18,6 @@ use futures::stream::{BoxStream, FuturesUnordered};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use http::HeaderMap;
 use std::sync::{Arc, OnceLock};
-use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::Sender;
 
@@ -32,14 +30,9 @@ impl Worker {
     ) -> Result<BoxStream<'static, Result<WorkerToCoordinatorMsg>>> {
         let key = request.task_key;
 
-        let entry = self
-            .task_data_entries
-            .get_with(key, async { Default::default() })
-            .await;
         // The coordinator can go away while the plan is being set (its query failed or was
-        // cancelled); this future is then dropped before the entry is written, and nothing else
-        // would remove the entry until the cache's idle timeout.
-        let unset_entry = RemoveUnsetEntry(Some((Arc::clone(&self.task_data_entries), key)));
+        // cancelled); the guard then removes the entry it never wrote.
+        let entry = TaskEntryGuard::get(&self.task_data_entries, key).await;
 
         let mut remote_work_unit_feed_registry = RemoteWorkUnitFeedRegistry::default();
         for decl in request.work_unit_feed_declarations {
@@ -106,9 +99,10 @@ impl Worker {
 
         let task_data_result = task_data().await.map_err(Arc::new);
 
-        let written = entry.write(task_data_result.clone());
-        unset_entry.disarm();
-        written.map_err(|e| exec_datafusion_err!("{e}"))?;
+        entry
+            .entry
+            .write(task_data_result.clone())
+            .map_err(|e| exec_datafusion_err!("{e}"))?;
 
         let task_data = task_data_result.map_err(DataFusionError::Shared)?;
 
@@ -200,25 +194,6 @@ impl Worker {
         Ok(futures::stream::select(load_info_stream, metrics_stream)
             .map(Ok)
             .boxed())
-    }
-}
-
-/// Removes a task entry from the worker's cache when dropped armed, i.e. before the entry was
-/// written.
-struct RemoveUnsetEntry(Option<(Arc<TaskDataEntries>, TaskKey)>);
-
-impl RemoveUnsetEntry {
-    fn disarm(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for RemoveUnsetEntry {
-    fn drop(&mut self) {
-        // Outside any runtime the worker is shutting down, and its cache with it.
-        if let (Some((entries, key)), Ok(rt)) = (self.0.take(), Handle::try_current()) {
-            rt.spawn(async move { entries.invalidate(&key).await });
-        }
     }
 }
 

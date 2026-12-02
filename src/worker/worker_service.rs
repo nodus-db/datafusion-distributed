@@ -7,12 +7,51 @@ use moka::future::Cache;
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::runtime::Handle;
 use url::Url;
 
 const TASK_CACHE_TTI: Duration = Duration::from_mins(10);
 
 pub(crate) type ResultTaskData = Result<TaskData, Arc<DataFusionError>>;
 pub(crate) type TaskDataEntries = Cache<TaskKey, Arc<SingleWriteMultiRead<ResultTaskData>>>;
+
+/// A task's entry, held by one request handler (the coordinator setting the plan, or a reader
+/// waiting for it). Dropped while the plan is still unset and with no other holder, it removes
+/// the entry from the cache: the request went away (its query failed or was cancelled) or gave
+/// up waiting, and nothing else would remove the entry before the cache's idle timeout.
+pub(crate) struct TaskEntryGuard {
+    entries: Arc<TaskDataEntries>,
+    key: TaskKey,
+    pub(crate) entry: Arc<SingleWriteMultiRead<ResultTaskData>>,
+}
+
+impl TaskEntryGuard {
+    pub(crate) async fn get(entries: &Arc<TaskDataEntries>, key: TaskKey) -> Self {
+        let entry = entries.get_with(key, async { Default::default() }).await;
+        Self {
+            entries: Arc::clone(entries),
+            key,
+            entry,
+        }
+    }
+}
+
+impl Drop for TaskEntryGuard {
+    fn drop(&mut self) {
+        // Only the cache and this guard may hold an entry this removes. ponytail: two holders
+        // dropping at the same instant each still see the other, and the entry then waits out the
+        // idle timeout; a request that gets the entry between this check and the removal waits on
+        // an entry no longer cached, and times out. Upgrade: moka `and_compute_with`, `Arc::ptr_eq`.
+        if self.entry.is_set() || Arc::strong_count(&self.entry) > 2 {
+            return;
+        }
+        // Outside any runtime the worker is shutting down, and its cache with it.
+        if let Ok(rt) = Handle::try_current() {
+            let (entries, key) = (Arc::clone(&self.entries), self.key);
+            rt.spawn(async move { entries.invalidate(&key).await });
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Worker {
