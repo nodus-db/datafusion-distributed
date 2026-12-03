@@ -15,9 +15,10 @@ use arrow_flight::FlightData;
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoder, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
 use arrow_select::dictionary::garbage_collect_any_dictionary;
-use arrow_select::take::take;
 use async_trait::async_trait;
-use datafusion::arrow::array::{Array, AsArray, RecordBatch, RecordBatchOptions, UInt64Array};
+use datafusion::arrow::array::{
+    Array, AsArray, MutableArrayData, RecordBatch, RecordBatchOptions, make_array,
+};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::ipc::writer::IpcWriteOptions;
@@ -394,12 +395,10 @@ fn build_flight_data_stream(
                 // Apply garbage collection of dictionary and view arrays before sending over the network
                 .and_then(|rb| std::future::ready(garbage_collect_arrays(rb)))
                 .map(move |rb| {
-                    futures::stream::iter(
-                        match rb.and_then(|rb| split_to_message_bytes(rb, max_message_bytes)) {
-                            Ok(parts) => parts.into_iter().map(Ok).collect::<Vec<_>>(),
-                            Err(err) => vec![Err(err)],
-                        },
-                    )
+                    futures::stream::iter(match rb {
+                        Ok(rb) => MessageSlices::new(rb, max_message_bytes),
+                        Err(err) => MessageSlices::failed(err),
+                    })
                 })
                 .flatten()
                 .map_err(|err| FlightError::Tonic(Box::new(datafusion_error_to_tonic_status(err)))),
@@ -407,84 +406,149 @@ fn build_flight_data_stream(
     Ok(stream)
 }
 
-/// [DistributedConfig::max_message_bytes]: `batch` split by rows into slices of at most `max`
-/// bytes of data each (`ArrayData::get_slice_memory_size`, the bytes the slice itself covers),
-/// halving until every slice fits. Each half is compacted before it is measured: a slice
-/// of a view or dictionary array keeps all of its source's buffers, and a slice of a list keeps
-/// all of its source's values (they would be encoded whole, and `get_slice_memory_size` counts
-/// them whole), so only a compacted slice shrinks with its rows (`compact_slice`).
-/// A single row above `max` cannot be split: the stream fails with `ResourcesExhausted`
-/// instead of sending a message its consumer did not plan for. `0` sends the batch as it is.
+/// [DistributedConfig::max_message_bytes]: the slices of one batch, in row order, of at most
+/// `max` bytes of data each (`ArrayData::get_slice_memory_size`, the bytes the slice itself
+/// covers; each [`Iterator::next`] holds one slice and the batch's untouched row ranges, which
+/// are views, so at most one compacted copy is alive besides the input).
+///
+/// A batch over `max` is first compacted (`compact_slice`): a slice of a view or dictionary
+/// array keeps all of its source's buffers, and a slice of a list, map, union or run-end array
+/// keeps all of its source's values, which would be encoded whole and which
+/// `get_slice_memory_size` counts whole. Only if the compacted batch is still over `max` is it
+/// halved by rows. A single row whose own bytes are over `max` cannot be split: the stream
+/// fails with `ResourcesExhausted` instead of sending a message its consumer did not plan for.
+/// A row that fits is never refused. `0` sends every batch as it is.
+struct MessageSlices {
+    pending: Vec<RecordBatch>,
+    max: usize,
+    error: Option<DataFusionError>,
+}
+
+enum Fit {
+    Whole(RecordBatch),
+    Halves(RecordBatch, RecordBatch),
+}
+
+impl MessageSlices {
+    fn new(batch: RecordBatch, max: usize) -> Self {
+        Self {
+            pending: vec![batch],
+            max,
+            error: None,
+        }
+    }
+
+    /// A stream that yields `error` and ends: the input stream failed.
+    fn failed(error: DataFusionError) -> Self {
+        Self {
+            pending: Vec::new(),
+            max: 0,
+            error: Some(error),
+        }
+    }
+
+    fn fit(&self, batch: RecordBatch) -> datafusion::common::Result<Fit, DataFusionError> {
+        let rows = batch.num_rows();
+        if self.max == 0 || rows == 0 || slice_bytes(&batch)? <= self.max {
+            return Ok(Fit::Whole(batch));
+        }
+        let batch = compact_slice(batch)?;
+        let bytes = slice_bytes(&batch)?;
+        if bytes <= self.max {
+            Ok(Fit::Whole(batch))
+        } else if rows == 1 {
+            Err(DataFusionError::ResourcesExhausted(format!(
+                "a row of {bytes} bytes is larger than this exchange's {} byte message bound",
+                self.max
+            )))
+        } else {
+            let half = rows / 2;
+            Ok(Fit::Halves(
+                batch.slice(0, half),
+                batch.slice(half, rows - half),
+            ))
+        }
+    }
+}
+
+impl Iterator for MessageSlices {
+    type Item = datafusion::common::Result<RecordBatch, DataFusionError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(error) = self.error.take() {
+            return Some(Err(error));
+        }
+        while let Some(batch) = self.pending.pop() {
+            match self.fit(batch) {
+                Ok(Fit::Whole(batch)) => return Some(Ok(batch)),
+                // The second half goes in first so the first half comes out first.
+                Ok(Fit::Halves(first, second)) => {
+                    self.pending.push(second);
+                    self.pending.push(first);
+                }
+                Err(error) => {
+                    self.pending.clear();
+                    return Some(Err(error));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// [`MessageSlices`] collected: the slices a test compares.
+#[cfg(test)]
 fn split_to_message_bytes(
     batch: RecordBatch,
     max: usize,
 ) -> datafusion::common::Result<Vec<RecordBatch>, DataFusionError> {
-    if max == 0 {
-        return Ok(vec![batch]);
-    }
-    let mut out = Vec::new();
-    let mut pending = vec![batch];
-    while let Some(batch) = pending.pop() {
-        let bytes = batch.columns().iter().try_fold(0usize, |sum, column| {
-            Ok::<_, DataFusionError>(sum.saturating_add(column.to_data().get_slice_memory_size()?))
-        })?;
-        let rows = batch.num_rows();
-        if bytes <= max || rows == 0 {
-            out.push(batch);
-        } else if rows == 1 {
-            return Err(DataFusionError::ResourcesExhausted(format!(
-                "a row of {bytes} bytes is larger than this exchange's {max} byte message bound"
-            )));
-        } else {
-            // The second half is pushed first so the first half is sent first: row order holds.
-            let half = rows / 2;
-            pending.push(compact_slice(batch.slice(half, rows - half))?);
-            pending.push(compact_slice(batch.slice(0, half))?);
-        }
-    }
-    Ok(out)
+    MessageSlices::new(batch, max).collect()
 }
 
-/// Whether a slice of an array of this type still counts the values of its source: a list's
-/// child is never sliced with it (a struct slices its fields, so one that holds a list does
-/// too).
-fn holds_list(data_type: &DataType) -> bool {
+/// The bytes of data `batch` covers: what the encoder writes for it, less the IPC framing.
+fn slice_bytes(batch: &RecordBatch) -> datafusion::common::Result<usize, DataFusionError> {
+    batch.columns().iter().try_fold(0usize, |sum, column| {
+        Ok(sum.saturating_add(column.to_data().get_slice_memory_size()?))
+    })
+}
+
+/// Whether a slice of an array of this type still keeps the values of its source: a list's
+/// child is never sliced with it (nor a map's, a union's or a run-end array's), a struct and a
+/// fixed-size list slice their children, so only one that holds such a type does.
+fn shares_values(data_type: &DataType) -> bool {
     match data_type {
         DataType::List(_)
         | DataType::LargeList(_)
         | DataType::ListView(_)
         | DataType::LargeListView(_)
-        | DataType::Map(..) => true,
-        DataType::FixedSizeList(field, _) => holds_list(field.data_type()),
-        DataType::Struct(fields) => fields.iter().any(|field| holds_list(field.data_type())),
+        | DataType::Map(..)
+        | DataType::Union(..)
+        | DataType::RunEndEncoded(..) => true,
+        DataType::FixedSizeList(field, _) => shares_values(field.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| shares_values(field.data_type())),
         _ => false,
     }
 }
 
-/// [`garbage_collect_arrays`] plus, for a column that holds a list, a `take` of every row into
-/// fresh arrays: the copy owns only the values its rows cover.
+/// [`garbage_collect_arrays`] plus, for a column whose slice shares values with its source,
+/// a copy that owns only the values its rows cover (`MutableArrayData` extends exactly the
+/// referenced child ranges, for every nested type).
 fn compact_slice(batch: RecordBatch) -> datafusion::common::Result<RecordBatch, DataFusionError> {
     let batch = garbage_collect_arrays(batch)?;
-    if !batch
-        .schema()
-        .fields()
-        .iter()
-        .any(|field| holds_list(field.data_type()))
-    {
-        return Ok(batch);
-    }
     let (schema, arrays, row_count) = batch.into_parts();
-    let rows = UInt64Array::from_iter_values(0..row_count as u64);
     let arrays = arrays
         .into_iter()
         .map(|array| {
-            if holds_list(array.data_type()) {
-                take(array.as_ref(), &rows, None)
+            if shares_values(array.data_type()) {
+                let data = array.to_data();
+                let mut copy = MutableArrayData::new(vec![&data], false, data.len());
+                copy.extend(0, 0, data.len());
+                Ok(make_array(copy.freeze()))
             } else {
                 Ok(array)
             }
         })
-        .collect::<datafusion::common::Result<Vec<_>, _>>()?;
+        .collect::<datafusion::common::Result<Vec<_>, DataFusionError>>()?;
     Ok(RecordBatch::try_new_with_options(
         schema,
         arrays,
@@ -528,22 +592,35 @@ fn garbage_collect_arrays(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_flight_data_stream, split_to_message_bytes};
+    use super::super::errors::map_status_to_datafusion_error;
+    use super::super::spawn_select_all::spawn_select_all;
+    use super::{RECORD_BATCH_BUFFER_SIZE, build_flight_data_stream, split_to_message_bytes};
     use arrow_flight::FlightData;
+    use arrow_flight::error::FlightError;
     use datafusion::arrow::array::{
-        Array, ArrayData, ArrayRef, Int64Array, ListArray, StringArray, StringViewArray,
-        StructArray,
+        Array, ArrayData, ArrayRef, BinaryArray, BinaryViewArray, Int64Array, Int64Builder,
+        LargeStringArray, ListArray, ListBuilder, MapBuilder, StringArray, StringBuilder,
+        StringDictionaryBuilder, StringViewArray, StructArray,
     };
     use datafusion::arrow::compute::concat_batches;
-    use datafusion::arrow::datatypes::{Field, Int64Type};
+    use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Int64Type};
     use datafusion::arrow::ipc::{CompressionType, MessageHeader, root_as_message};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::common::DataFusionError;
     use datafusion::execution::SendableRecordBatchStream;
+    use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-    use futures::TryStreamExt;
+    use futures::{StreamExt, TryStreamExt};
     use std::sync::Arc;
+    use std::time::Duration;
 
+    // ---- batches, one builder per column kind -------------------------------------------------
+
+    fn batch_of(name: &str, array: ArrayRef) -> RecordBatch {
+        RecordBatch::try_from_iter([(name, array)]).unwrap()
+    }
+
+    /// An `Int64` id and a `Utf8` payload of `payload` bytes per row.
     fn wide(rows: usize, payload: usize) -> RecordBatch {
         RecordBatch::try_from_iter([
             (
@@ -573,56 +650,57 @@ mod tests {
         .unwrap()
     }
 
-    fn slice_bytes(batch: &RecordBatch) -> usize {
-        batch
-            .columns()
-            .iter()
-            .map(|column| column.to_data().get_slice_memory_size().unwrap())
-            .sum()
+    fn large_utf8(rows: usize, payload: usize) -> RecordBatch {
+        let array = LargeStringArray::from_iter_values((0..rows).map(|_| "x".repeat(payload)));
+        batch_of("l", Arc::new(array))
     }
 
-    #[test]
-    fn a_batch_is_split_into_slices_under_the_bound_in_row_order() {
-        let batch = wide(1000, 1024);
-        let max = 64 * 1024;
-        let parts = split_to_message_bytes(batch.clone(), max).unwrap();
-        assert!(parts.len() > 1);
-        assert!(parts.iter().all(|part| slice_bytes(part) <= max));
-        assert_eq!(concat_batches(&batch.schema(), &parts).unwrap(), batch);
+    fn binary(rows: usize, payload: usize) -> RecordBatch {
+        let values = vec![vec![7u8; payload]; rows];
+        batch_of("b", Arc::new(BinaryArray::from_iter_values(values.iter())))
     }
 
-    /// A `Utf8View` payload (what a parquet scan produces) keeps one set of data buffers across
-    /// every slice: the split must compact each half, or no half ever gets smaller.
-    #[test]
-    fn a_view_column_is_split_under_the_bound_too() {
-        let batch = wide_view(1000, 1024);
-        let max = 64 * 1024;
-        let parts = split_to_message_bytes(batch.clone(), max).unwrap();
-        assert!(parts.len() > 1);
-        assert!(parts.iter().all(|part| slice_bytes(part) <= max));
-        assert_eq!(concat_batches(&batch.schema(), &parts).unwrap(), batch);
+    fn binary_view(rows: usize, payload: usize) -> RecordBatch {
+        let values = vec![vec![7u8; payload]; rows];
+        batch_of(
+            "bv",
+            Arc::new(BinaryViewArray::from_iter_values(values.iter())),
+        )
     }
 
-    #[test]
-    fn no_bound_and_a_fitting_batch_are_sent_whole() {
-        let batch = wide(10, 16);
-        assert_eq!(
-            split_to_message_bytes(batch.clone(), 0).unwrap(),
-            vec![batch.clone()]
-        );
-        assert_eq!(
-            split_to_message_bytes(batch.clone(), usize::MAX).unwrap(),
-            vec![batch]
-        );
+    /// Every third id and every fourth payload null: the validity bitmaps are part of the bytes.
+    fn nullable(rows: usize, payload: usize) -> RecordBatch {
+        let ids = Int64Array::from_iter((0..rows).map(|i| (i % 3 != 0).then_some(i as i64)));
+        let text =
+            StringArray::from_iter((0..rows).map(|i| (i % 4 != 0).then(|| "y".repeat(payload))));
+        RecordBatch::try_from_iter([
+            ("id", Arc::new(ids) as ArrayRef),
+            ("t", Arc::new(text) as ArrayRef),
+        ])
+        .unwrap()
     }
 
-    #[test]
-    fn a_row_above_the_bound_is_resources_exhausted() {
-        let err = split_to_message_bytes(wide(4, 4096), 1024).unwrap_err();
-        assert!(
-            matches!(err, DataFusionError::ResourcesExhausted(_)),
-            "{err:?}"
-        );
+    /// Rows with no value bytes at all: a slice is its offsets and nothing else.
+    fn empty_strings(rows: usize) -> RecordBatch {
+        batch_of(
+            "e",
+            Arc::new(StringArray::from_iter_values((0..rows).map(|_| ""))),
+        )
+    }
+
+    fn int64s(rows: usize) -> RecordBatch {
+        batch_of("n", Arc::new(Int64Array::from_iter_values(0..rows as i64)))
+    }
+
+    /// Every row has its own dictionary value: a slice of the keys keeps all of the values.
+    fn dictionary(rows: usize, payload: usize) -> RecordBatch {
+        let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+        for row in 0..rows {
+            builder
+                .append(format!("{row}:{}", "d".repeat(payload)))
+                .unwrap();
+        }
+        batch_of("d", Arc::new(builder.finish()))
     }
 
     /// `rows` lists of `per_row` Int64 values each: a sliced list array still counts its whole
@@ -635,8 +713,7 @@ mod tests {
     }
 
     fn list_batch(rows: usize, per_row: usize) -> RecordBatch {
-        RecordBatch::try_from_iter([("l", Arc::new(list_array(rows, per_row)) as ArrayRef)])
-            .unwrap()
+        batch_of("l", Arc::new(list_array(rows, per_row)))
     }
 
     /// The same lists one level down, in a struct: slicing a struct slices its children, but not
@@ -644,96 +721,411 @@ mod tests {
     fn struct_of_list_batch(rows: usize, per_row: usize) -> RecordBatch {
         let list = list_array(rows, per_row);
         let field = Arc::new(Field::new("l", list.data_type().clone(), true));
-        let array = StructArray::from(vec![(field, Arc::new(list) as ArrayRef)]);
-        RecordBatch::try_from_iter([("s", Arc::new(array) as ArrayRef)]).unwrap()
+        batch_of(
+            "s",
+            Arc::new(StructArray::from(vec![(field, Arc::new(list) as ArrayRef)])),
+        )
     }
 
-    /// A row of a list column that fits the bound is not refused: a slice of a list array is
-    /// measured by its own values, not by the whole child it was cut from.
-    #[test]
-    fn a_list_column_whose_rows_fit_is_split_not_refused() {
-        let max = 1024;
-        for batch in [list_batch(64, 16), struct_of_list_batch(64, 16)] {
-            // 16 Int64 values and an offset are about 140 bytes: one row fits many times over.
-            assert!(
-                slice_bytes(&batch.slice(0, 1)) > max,
-                "premise: a bare slice counts the whole child"
-            );
-            let parts = split_to_message_bytes(batch.clone(), max).unwrap();
-            assert!(parts.len() > 1);
-            assert!(parts.iter().all(|part| slice_bytes(part) <= max));
-            assert_eq!(concat_batches(&batch.schema(), &parts).unwrap(), batch);
+    /// Lists of `per_row` 32 byte strings: variable-length values inside a list.
+    fn list_of_utf8(rows: usize, per_row: usize) -> RecordBatch {
+        let mut builder = ListBuilder::new(StringBuilder::new());
+        for _ in 0..rows {
+            for _ in 0..per_row {
+                builder.values().append_value("v".repeat(32));
+            }
+            builder.append(true);
         }
+        batch_of("ls", Arc::new(builder.finish()))
     }
 
-    /// Nodes and buffers an IPC record-batch message describes for `data`: one node per array
-    /// and child, one validity buffer plus the data buffers of each.
-    fn ipc_nodes_and_buffers(data: &ArrayData) -> (usize, usize) {
-        let (mut nodes, mut buffers) = (1, data.buffers().len() + 1);
-        for child in data.child_data() {
-            let (n, b) = ipc_nodes_and_buffers(child);
-            nodes += n;
-            buffers += b;
+    fn map_batch(rows: usize, per_row: usize) -> RecordBatch {
+        let mut builder = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+        for _ in 0..rows {
+            for entry in 0..per_row {
+                builder.keys().append_value(format!("key-{entry}"));
+                builder.values().append_value(entry as i64);
+            }
+            builder.append(true).unwrap();
         }
-        (nodes, buffers)
+        batch_of("m", Arc::new(builder.finish()))
     }
 
-    /// The wire size of a message is its slice's bytes plus the IPC framing, which the bound does
-    /// not count. Framing, from the IPC format (arrow-ipc `IpcWriteOptions::default`, alignment
-    /// 64): per buffer a 16 byte buffer descriptor in the metadata, up to 63 bytes of padding to
-    /// the 64 byte alignment and, when compressed, an 8 byte uncompressed-length prefix; per
-    /// node a 16 byte field node and an 8 byte variadic-count slot (view columns); and a fixed
-    /// part for the flatbuffer `Message` and `RecordBatch` tables (a few dozen bytes each) and
-    /// the header's own alignment padding, bounded here by 256.
+    /// One batch per column kind the bound has to hold for, each several times over the bound
+    /// at [`MAX`]: fixed width, variable length (`Utf8`, `LargeUtf8`, `Binary` and both view
+    /// types), validity bitmaps, offsets without values, dictionaries, `List`, `List` of
+    /// variable length, `Struct` of `List`, `Map`, and many small rows.
+    fn cases() -> Vec<(&'static str, RecordBatch)> {
+        vec![
+            ("utf8", wide(300, 1024)),
+            ("large_utf8", large_utf8(300, 1024)),
+            ("binary", binary(300, 1024)),
+            ("utf8_view", wide_view(300, 1024)),
+            ("binary_view", binary_view(300, 1024)),
+            ("validity_bitmaps", nullable(2000, 128)),
+            ("offsets_only", empty_strings(100_000)),
+            ("dictionary", dictionary(300, 1024)),
+            ("list", list_batch(512, 16)),
+            ("list_of_utf8", list_of_utf8(600, 4)),
+            ("struct_of_list", struct_of_list_batch(512, 16)),
+            ("map", map_batch(1000, 8)),
+            ("many_small_rows", int64s(200_000)),
+        ]
+    }
+
+    const MAX: usize = 64 * 1024;
+
+    fn bytes(batch: &RecordBatch) -> usize {
+        batch
+            .columns()
+            .iter()
+            .map(|column| column.to_data().get_slice_memory_size().unwrap())
+            .sum()
+    }
+
+    fn stream_of(batches: Vec<RecordBatch>) -> SendableRecordBatchStream {
+        Box::pin(RecordBatchStreamAdapter::new(
+            batches[0].schema(),
+            futures::stream::iter(batches.into_iter().map(Ok::<_, DataFusionError>)),
+        ))
+    }
+
+    async fn encode(
+        batch: &RecordBatch,
+        compression: Option<CompressionType>,
+        max: usize,
+    ) -> Vec<FlightData> {
+        build_flight_data_stream(stream_of(vec![batch.clone()]), compression, max)
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap()
+    }
+
+    // ---- the IPC framing, derived from the format ---------------------------------------------
+    //
+    // The bound counts the data of a slice (`get_slice_memory_size`); a message on the wire also
+    // carries its IPC framing. Each constant below is an upper bound read off the Arrow IPC
+    // format (format/Message.fbs, format/Schema.fbs and the stream-format description), not off
+    // a measurement. A message is `FlightData { data_header, data_body }`; `data_header` is the
+    // flatbuffer `Message` without the stream's 4 byte continuation marker and 4 byte length
+    // prefix (the stream writer adds them, the Flight encoder does not; both are counted anyway).
+    //
+    // Fixed part, per message (a record batch, and a dictionary batch for each dictionary column):
+    //   continuation marker and length prefix                       8
+    //   `Message` table: vtable of 5 fields (2 + 2 + 5 * 2)        14
+    //     table: soffset 4, version 2, header_type 1, header 4,
+    //     body_length 8, custom_metadata 4, alignment             <= 32
+    //   `RecordBatch` table: vtable of 5 fields                    14
+    //     table: soffset 4, length 8, nodes 4, buffers 4,
+    //     compression 4, variadic counts 4, alignment             <= 36
+    //   `BodyCompression` table (vtable 8, table 8)                 16
+    //   the three vectors' length prefixes (nodes, buffers, variadic counts)   3 * 4 = 12
+    //   `DictionaryBatch` table (id 8, data 4, is_delta 1, vtable 8, alignment)  <= 24
+    //   flatbuffer root offset and builder padding, <= 7 per object, 8 objects  <= 56
+    //                                                            sum <= 212 < 256
+    // Per node (a `FieldNode`, 16 bytes: length and null count as two i64) plus, for a view
+    // column, one i64 variadic buffer count: 16 + 8.
+    // Per buffer: a `Buffer` descriptor in the metadata (offset and length, two i64): 16; the
+    // body pads every buffer to the writer's alignment (`IpcWriteOptions::default`: 64): <= 63;
+    // and when the body is compressed each buffer starts with an 8 byte uncompressed length: 8.
+    // Every node has a validity buffer descriptor, empty when it has no nulls, and each data
+    // buffer of its layout (`ArrayData::buffers`).
     const IPC_FIXED: usize = 256;
     const IPC_PER_NODE: usize = 16 + 8;
     const IPC_PER_BUFFER: usize = 16 + 63 + 8;
 
-    /// Every message the real encoder produces for the split slices stays within the bound plus
-    /// its framing, and the encoder sends one message per slice (it does not split again).
+    /// Nodes, buffers and dictionary columns an IPC message set describes for `data`: one node
+    /// per array and child, a validity buffer plus the data buffers of each.
+    fn ipc_counts(data: &ArrayData) -> (usize, usize, usize) {
+        let dictionary = usize::from(matches!(data.data_type(), DataType::Dictionary(..)));
+        let (mut nodes, mut buffers, mut dictionaries) = (1, data.buffers().len() + 1, dictionary);
+        for child in data.child_data() {
+            let (n, b, d) = ipc_counts(child);
+            nodes += n;
+            buffers += b;
+            dictionaries += d;
+        }
+        (nodes, buffers, dictionaries)
+    }
+
+    fn ipc_framing(part: &RecordBatch) -> usize {
+        let (mut nodes, mut buffers, mut dictionaries) = (0, 0, 0);
+        for column in part.columns() {
+            let (n, b, d) = ipc_counts(&column.to_data());
+            nodes += n;
+            buffers += b;
+            dictionaries += d;
+        }
+        IPC_FIXED * (1 + dictionaries) + nodes * IPC_PER_NODE + buffers * IPC_PER_BUFFER
+    }
+
+    /// The bytes on the wire of each slice: its record-batch message and the dictionary messages
+    /// sent before it.
+    fn wire_bytes_per_slice(sent: &[FlightData]) -> Vec<usize> {
+        let (mut out, mut acc) = (Vec::new(), 0);
+        for data in sent {
+            let kind = root_as_message(&data.data_header).unwrap().header_type();
+            if kind == MessageHeader::Schema {
+                continue;
+            }
+            acc += data.data_header.len() + data.data_body.len();
+            if kind == MessageHeader::RecordBatch {
+                out.push(std::mem::take(&mut acc));
+            }
+        }
+        out
+    }
+
+    // ---- the tests ----------------------------------------------------------------------------
+
+    /// (b), (c), (d), (e), (g) and the framing: every column kind is split into slices under the
+    /// bound, in row order and without loss, and what the real encoder writes for each slice
+    /// is at most its data plus the derived framing (and so at most the bound plus it), plain
+    /// and zstd-compressed.
     #[tokio::test]
-    async fn an_encoded_slice_is_within_the_bound_plus_the_ipc_framing() {
-        let max = 64 * 1024;
-        let batches = [
-            wide(300, 1024),
-            wide_view(300, 1024),
-            list_batch(512, 16),
-            struct_of_list_batch(512, 16),
-        ];
+    async fn every_column_kind_splits_under_the_bound_and_encodes_within_the_derived_framing() {
         for compression in [None, Some(CompressionType::ZSTD)] {
-            for batch in &batches {
-                let parts = split_to_message_bytes(batch.clone(), max).unwrap();
-                let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
-                    batch.schema(),
-                    futures::stream::iter(vec![Ok::<_, DataFusionError>(batch.clone())]),
-                ));
-                let sent: Vec<FlightData> = build_flight_data_stream(stream, compression, max)
-                    .unwrap()
-                    .try_collect()
-                    .await
-                    .unwrap();
-                let messages: Vec<&FlightData> = sent
-                    .iter()
-                    .filter(|data| {
-                        root_as_message(&data.data_header).unwrap().header_type()
-                            == MessageHeader::RecordBatch
-                    })
-                    .collect();
-                assert_eq!(messages.len(), parts.len(), "one message per slice");
-                for (message, part) in messages.iter().zip(&parts) {
-                    let (nodes, buffers) = part
-                        .columns()
-                        .iter()
-                        .map(|column| ipc_nodes_and_buffers(&column.to_data()))
-                        .fold((0, 0), |(n, b), (cn, cb)| (n + cn, b + cb));
-                    let framing = IPC_FIXED + nodes * IPC_PER_NODE + buffers * IPC_PER_BUFFER;
-                    let wire = message.data_header.len() + message.data_body.len();
+            for (name, batch) in cases() {
+                let parts = split_to_message_bytes(batch.clone(), MAX)
+                    .unwrap_or_else(|err| panic!("{name}: a batch that fits was refused: {err}"));
+                assert!(parts.len() > 1, "{name}: not split");
+                for part in &parts {
                     assert!(
-                        wire <= max + framing,
-                        "{compression:?}: a message of {wire} bytes exceeds {max} + {framing} framing"
+                        bytes(part) <= MAX,
+                        "{name}: a slice of {} bytes",
+                        bytes(part)
+                    );
+                }
+                assert_eq!(
+                    concat_batches(&batch.schema(), &parts).unwrap(),
+                    batch,
+                    "{name}: rows lost or reordered"
+                );
+                let wire = wire_bytes_per_slice(&encode(&batch, compression, MAX).await);
+                assert_eq!(
+                    wire.len(),
+                    parts.len(),
+                    "{name}: one record batch per slice"
+                );
+                for (wire, part) in wire.iter().zip(&parts) {
+                    let framing = ipc_framing(part);
+                    assert!(
+                        *wire <= bytes(part) + framing && *wire <= MAX + framing,
+                        "{name} {compression:?}: {wire} bytes on the wire for a slice of {} bytes \
+                         and {framing} bytes of derived framing",
+                        bytes(part)
                     );
                 }
             }
         }
+    }
+
+    /// (f) A row that fits is never refused, however its batch got there: a one-row slice of a
+    /// big batch still keeps its source's buffers, values or dictionary, and must be measured
+    /// by its own bytes. (Hard rule: a `ResourcesExhausted` for a row that fits is a defect.)
+    #[test]
+    fn a_one_row_slice_of_a_big_batch_is_not_refused_in_any_column_kind() {
+        for (name, batch) in cases() {
+            let row = batch.slice(5, 1);
+            let parts = split_to_message_bytes(row.clone(), MAX).unwrap_or_else(|err| {
+                panic!("{name}: a row of its own {} bytes: {err}", bytes(&row))
+            });
+            assert_eq!(parts.len(), 1, "{name}");
+            assert_eq!(parts[0], row, "{name}");
+        }
+    }
+
+    /// (f) A single row above the bound is `ResourcesExhausted`, in plain and nested columns:
+    /// its own bytes, not the bytes of what it was sliced from.
+    #[test]
+    fn a_row_above_the_bound_is_resources_exhausted() {
+        let rows = [
+            ("utf8", wide(4, 4096)),
+            ("utf8_view", wide_view(4, 4096)),
+            ("list", list_batch(4, 1000)),
+            ("struct_of_list", struct_of_list_batch(4, 1000)),
+        ];
+        for (name, batch) in rows {
+            let err = split_to_message_bytes(batch, 1024).unwrap_err();
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "{name}: {err:?}"
+            );
+        }
+    }
+
+    /// (f) `0` and a fitting batch are sent whole, and so is a single row just under the bound.
+    #[test]
+    fn no_bound_and_a_fitting_batch_are_sent_whole() {
+        let batch = wide(10, 16);
+        assert_eq!(
+            split_to_message_bytes(batch.clone(), 0).unwrap(),
+            vec![batch.clone()]
+        );
+        assert_eq!(
+            split_to_message_bytes(batch.clone(), usize::MAX).unwrap(),
+            vec![batch]
+        );
+        let one = wide(1, 60 * 1024);
+        assert_eq!(split_to_message_bytes(one.clone(), MAX).unwrap(), vec![one]);
+    }
+
+    /// (g) Many small rows make few slices: halving cannot cut below half the bound.
+    #[test]
+    fn many_small_rows_make_few_slices() {
+        let batch = int64s(200_000);
+        let parts = split_to_message_bytes(batch.clone(), MAX).unwrap();
+        assert!(
+            parts.len() <= 3 * bytes(&batch).div_ceil(MAX),
+            "{}",
+            parts.len()
+        );
+    }
+
+    /// (a) A plain column is cut into row ranges of the same buffers: the split copies nothing
+    /// for it. Only a column whose slice keeps its source's values (views, dictionaries, lists)
+    /// is copied, one batch at a time (`MessageSlices` is an iterator: a slice is produced when
+    /// it is asked for), so besides the input batch at most one copy of one slice is alive.
+    #[test]
+    fn a_plain_column_is_split_without_a_copy() {
+        let batch = wide(300, 1024);
+        let source = batch.column(1).to_data();
+        let parts = split_to_message_bytes(batch.clone(), MAX).unwrap();
+        assert!(parts.len() > 1);
+        for part in &parts {
+            let data = part.column(1).to_data();
+            assert_eq!(
+                data.buffers()[1].as_ptr(),
+                source.buffers()[1].as_ptr(),
+                "a slice of a plain column must share its source's value buffer"
+            );
+        }
+    }
+
+    /// What a stream's messages hold in the pool, per message at most the bound plus the framing
+    /// of a `wide` slice: two nodes, five buffers.
+    fn wide_message_bound(max: usize) -> usize {
+        max + IPC_FIXED + 2 * IPC_PER_NODE + 5 * IPC_PER_BUFFER
+    }
+
+    /// `streams` producers of `wide` batches, merged as the worker merges its partitions
+    /// (`spawn_select_all` over one pool), read by a slow consumer: the most the pool held and
+    /// the messages received.
+    async fn pool_peak_with_a_slow_consumer(streams: usize, max: usize) -> (usize, usize) {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let encoders = (0..streams)
+            .map(|_| {
+                build_flight_data_stream(stream_of(vec![wide(64, 1024); 20]), None, max).unwrap()
+            })
+            .collect();
+        let mut merged = Box::pin(spawn_select_all(
+            encoders,
+            Arc::clone(&pool),
+            RECORD_BATCH_BUFFER_SIZE,
+        ));
+        let (mut peak, mut messages) = (0, 0);
+        loop {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            peak = peak.max(pool.reserved());
+            match merged.next().await {
+                Some(message) => {
+                    message.unwrap();
+                    messages += 1;
+                }
+                None => return (peak, messages),
+            }
+        }
+    }
+
+    /// (i) and (h) Backpressure: a slow consumer holds each producer to its channel plus the
+    /// message in hand, `RECORD_BATCH_BUFFER_SIZE + 1` messages of at most the bound plus
+    /// framing, for one producer and for four sharing a pool; unbounded, the same producers
+    /// hold several times that (so the bound is what the assertion measures).
+    #[tokio::test]
+    async fn a_slow_consumer_holds_the_pool_to_the_bound_per_stream() {
+        let max = 16 * 1024;
+        for streams in [1, 4] {
+            let ceiling = streams * (RECORD_BATCH_BUFFER_SIZE + 1) * wide_message_bound(max);
+            let (peak, messages) = pool_peak_with_a_slow_consumer(streams, max).await;
+            assert!(messages > streams * 20, "{messages} messages");
+            assert!(
+                peak <= ceiling,
+                "{streams} streams held {peak} bytes, over {ceiling}"
+            );
+            let (unbounded, _) = pool_peak_with_a_slow_consumer(streams, 0).await;
+            assert!(
+                unbounded > ceiling,
+                "{streams} unbounded streams held only {unbounded} bytes: the bound is not what \
+                 holds {peak} under {ceiling}"
+            );
+        }
+    }
+
+    async fn settled(pool: &Arc<dyn MemoryPool>) -> usize {
+        for _ in 0..200 {
+            if pool.reserved() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        pool.reserved()
+    }
+
+    /// (j) Cancellation mid-stream: dropping the merged stream with messages still queued
+    /// returns the pool to zero.
+    #[tokio::test]
+    async fn dropping_the_stream_mid_way_returns_the_pool_to_zero() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let encoders = (0..4)
+            .map(|_| {
+                build_flight_data_stream(stream_of(vec![wide(64, 1024); 20]), None, 16 * 1024)
+                    .unwrap()
+            })
+            .collect();
+        let mut merged = Box::pin(spawn_select_all(
+            encoders,
+            Arc::clone(&pool),
+            RECORD_BATCH_BUFFER_SIZE,
+        ));
+        for _ in 0..3 {
+            merged.next().await.unwrap().unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            pool.reserved() > 0,
+            "nothing was queued: the test proves nothing"
+        );
+        drop(merged);
+        assert_eq!(
+            settled(&pool).await,
+            0,
+            "the pool kept bytes after the drop"
+        );
+    }
+
+    /// (j) and (f) A row above the bound in the middle of a stream: the messages before it
+    /// arrive, then the stream ends with the typed `ResourcesExhausted` (through the status the
+    /// consumer decodes), and the pool returns to zero.
+    #[tokio::test]
+    async fn an_oversized_row_mid_stream_ends_it_typed_and_releases_the_pool() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let batches = vec![wide(8, 1024), wide(1, 40_000), wide(8, 1024)];
+        let encoder = build_flight_data_stream(stream_of(batches), None, 16 * 1024).unwrap();
+        let merged = spawn_select_all(vec![encoder], Arc::clone(&pool), RECORD_BATCH_BUFFER_SIZE);
+        let items: Vec<_> = merged.collect().await;
+        assert!(items.len() >= 2, "{} items", items.len());
+        assert!(items[..items.len() - 1].iter().all(Result::is_ok));
+        match items.into_iter().last().unwrap() {
+            Err(FlightError::Tonic(status)) => {
+                let err = map_status_to_datafusion_error(*status);
+                assert!(
+                    matches!(err, DataFusionError::ResourcesExhausted(_)),
+                    "{err:?}"
+                );
+            }
+            other => panic!("the stream did not end with the typed refusal: {other:?}"),
+        }
+        assert_eq!(settled(&pool).await, 0);
     }
 }
