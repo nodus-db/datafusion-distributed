@@ -17,7 +17,7 @@ use arrow_flight::error::FlightError;
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    Array, AsArray, MutableArrayData, RecordBatch, RecordBatchOptions, make_array,
+    Array, ArrayData, AsArray, MutableArrayData, RecordBatch, RecordBatchOptions, make_array,
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::ipc::CompressionType;
@@ -530,23 +530,22 @@ fn shares_values(data_type: &DataType) -> bool {
     }
 }
 
-/// [`garbage_collect_arrays`] plus, for a column whose slice shares values with its source,
-/// a copy that owns only the values its rows cover (`MutableArrayData` extends exactly the
-/// referenced child ranges, for every nested type).
+/// A batch whose columns own only what their rows reference: a column that shares values with
+/// its source is copied (`MutableArrayData` extends exactly the referenced child ranges, for
+/// every nested type), then [`collect_garbage`] shrinks dictionaries and view buffers at any
+/// depth.
 fn compact_slice(batch: RecordBatch) -> datafusion::common::Result<RecordBatch, DataFusionError> {
-    let batch = garbage_collect_arrays(batch)?;
     let (schema, arrays, row_count) = batch.into_parts();
     let arrays = arrays
         .into_iter()
         .map(|array| {
-            if shares_values(array.data_type()) {
-                let data = array.to_data();
+            let mut data = array.to_data();
+            if shares_values(data.data_type()) {
                 let mut copy = MutableArrayData::new(vec![&data], false, data.len());
                 copy.extend(0, 0, data.len());
-                Ok(make_array(copy.freeze()))
-            } else {
-                Ok(array)
+                data = copy.freeze();
             }
+            Ok(make_array(collect_garbage(data)?))
         })
         .collect::<datafusion::common::Result<Vec<_>, DataFusionError>>()?;
     Ok(RecordBatch::try_new_with_options(
@@ -554,6 +553,34 @@ fn compact_slice(batch: RecordBatch) -> datafusion::common::Result<RecordBatch, 
         arrays,
         &RecordBatchOptions::new().with_row_count(Some(row_count)),
     )?)
+}
+
+/// `data` with the unreferenced values of every dictionary and the unreferenced buffers of
+/// every view array in it dropped, however deep: a list, struct or map of such a column keeps
+/// them as long as one of its rows does not. Lengths are unchanged, so the parents are
+/// rebuilt around the compacted children as they are.
+fn collect_garbage(data: ArrayData) -> datafusion::common::Result<ArrayData, DataFusionError> {
+    match data.data_type().clone() {
+        DataType::Dictionary(..) => {
+            let array = make_array(data);
+            let Some(dictionary) = array.as_any_dictionary_opt() else {
+                return Ok(array.to_data());
+            };
+            Ok(garbage_collect_any_dictionary(dictionary)?.to_data())
+        }
+        DataType::Utf8View => Ok(make_array(data).as_string_view().gc().to_data()),
+        DataType::BinaryView => Ok(make_array(data).as_binary_view().gc().to_data()),
+        _ if data.child_data().is_empty() => Ok(data),
+        _ => {
+            let children = data
+                .child_data()
+                .iter()
+                .cloned()
+                .map(collect_garbage)
+                .collect::<datafusion::common::Result<Vec<_>, DataFusionError>>()?;
+            Ok(data.into_builder().child_data(children).build()?)
+        }
+    }
 }
 
 /// Garbage collects values sub-arrays.
@@ -600,7 +627,8 @@ mod tests {
     use datafusion::arrow::array::{
         Array, ArrayData, ArrayRef, BinaryArray, BinaryViewArray, Int32Array, Int64Array,
         Int64Builder, LargeStringArray, ListArray, ListBuilder, MapBuilder, RunArray, StringArray,
-        StringBuilder, StringDictionaryBuilder, StringViewArray, StructArray, UnionArray,
+        StringBuilder, StringDictionaryBuilder, StringViewArray, StringViewBuilder, StructArray,
+        UnionArray,
     };
     use datafusion::arrow::buffer::ScalarBuffer;
     use datafusion::arrow::compute::concat_batches;
@@ -792,11 +820,59 @@ mod tests {
         )
     }
 
+    /// Lists of `per_row` 32 byte `Utf8View` values: the view buffers hang off the list's child,
+    /// which a slice of the list keeps whole.
+    fn list_of_view(rows: usize, per_row: usize) -> RecordBatch {
+        let mut builder = ListBuilder::new(StringViewBuilder::new());
+        for _ in 0..rows {
+            for _ in 0..per_row {
+                builder.values().append_value("v".repeat(32));
+            }
+            builder.append(true);
+        }
+        batch_of("lv", Arc::new(builder.finish()))
+    }
+
+    /// Lists of `per_row` dictionary values, each distinct: the dictionary hangs off the list's
+    /// child.
+    fn list_of_dictionary(rows: usize, per_row: usize) -> RecordBatch {
+        let mut builder = ListBuilder::new(StringDictionaryBuilder::<Int32Type>::new());
+        for row in 0..rows {
+            for entry in 0..per_row {
+                let value = format!("{row}-{entry}:{}", "d".repeat(24));
+                builder.values().append(value).unwrap();
+            }
+            builder.append(true);
+        }
+        batch_of("ld", Arc::new(builder.finish()))
+    }
+
+    /// `array` as the only field of a struct column.
+    fn struct_of(array: ArrayRef) -> RecordBatch {
+        let field = Arc::new(Field::new("f", array.data_type().clone(), true));
+        batch_of("s", Arc::new(StructArray::from(vec![(field, array)])))
+    }
+
+    /// A map from a 5 byte key to a 32 byte `Utf8View` value.
+    fn map_of_view(rows: usize, per_row: usize) -> RecordBatch {
+        let mut builder = MapBuilder::new(None, StringBuilder::new(), StringViewBuilder::new());
+        for _ in 0..rows {
+            for entry in 0..per_row {
+                builder.keys().append_value(format!("k{entry:04}"));
+                builder.values().append_value("v".repeat(32));
+            }
+            builder.append(true).unwrap();
+        }
+        batch_of("mv", Arc::new(builder.finish()))
+    }
+
     /// One batch per column kind the bound has to hold for, each several times over the bound
     /// at [`MAX`]: fixed width, variable length (`Utf8`, `LargeUtf8`, `Binary` and both view
     /// types), validity bitmaps, offsets without values, dictionaries, `List`, `List` of
     /// variable length, `Struct` of `List`, `Map`, `Union` (dense and sparse),
-    /// `RunEndEncoded`, and many small rows.
+    /// `RunEndEncoded`, and views or dictionaries nested in a `List`, a `Struct` or a `Map`
+    /// (their buffers and values are shared with the source however deep they sit).
+    /// Many small rows.
     fn cases() -> Vec<(&'static str, RecordBatch)> {
         vec![
             ("utf8", wide(300, 1024)),
@@ -814,6 +890,17 @@ mod tests {
             ("dense_union", union_batch(600, 1024, true)),
             ("sparse_union", union_batch(300, 1024, false)),
             ("run_end_encoded", run_end_encoded(300, 1024)),
+            ("list_of_view", list_of_view(600, 4)),
+            ("list_of_dictionary", list_of_dictionary(600, 4)),
+            (
+                "struct_of_view",
+                struct_of(wide_view(300, 1024).column(1).clone()),
+            ),
+            (
+                "struct_of_dictionary",
+                struct_of(dictionary(300, 1024).column(0).clone()),
+            ),
+            ("map_of_view", map_of_view(500, 8)),
             ("many_small_rows", int64s(200_000)),
         ]
     }
