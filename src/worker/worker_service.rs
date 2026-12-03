@@ -247,4 +247,38 @@ mod tests {
         settle().await;
         assert!(entries.get(&key).await.is_none());
     }
+
+    /// MF-F3 cell: the task entries of a worker stay within its task budget. A coordinator that
+    /// set a task's plan and then stalled (its stream neither ends nor fails) leaves a SET entry,
+    /// which the guard keeps by design until the stream ends or the idle timeout. The cache has
+    /// no capacity, so the entries of any number of stalled coordinators are all held.
+    /// The budget is derived, not fitted: the statements a worker serves at once times the stages
+    /// one statement can place on it.
+    #[tokio::test]
+    async fn f3_the_entries_of_stalled_coordinators_stay_within_the_task_budget() {
+        const STATEMENTS: usize = 4;
+        const STAGES_PER_STATEMENT: usize = 3;
+        const BUDGET: usize = STATEMENTS * STAGES_PER_STATEMENT;
+        const STALLED: usize = 10 * BUDGET;
+        let entries = Arc::new(TaskDataEntries::builder().build());
+
+        for _ in 0..STALLED {
+            let guard = TaskEntryGuard::get(&entries, new_key()).await;
+            guard
+                .entry
+                .write(Err(Arc::new(DataFusionError::Internal(
+                    "coordinator stalled".to_string(),
+                ))))
+                .unwrap();
+        }
+        entries.run_pending_tasks().await;
+
+        let held = entries.entry_count() as usize;
+        assert!(
+            held <= BUDGET,
+            "F3 RED: {STALLED} stalled coordinators set a plan each and the cache holds {held} \
+             entries; the worker's task budget is {BUDGET} ({STATEMENTS} statements x \
+             {STAGES_PER_STATEMENT} stages)"
+        );
+    }
 }
