@@ -5,7 +5,7 @@ mod tests {
 
     use datafusion::arrow::array::{Int64Array, StringArray};
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::common::{DataFusionError, Result};
+    use datafusion::common::Result;
     use datafusion::physical_plan::collect;
     use datafusion::prelude::SessionContext;
     use datafusion_distributed::DefaultSessionBuilder;
@@ -30,20 +30,19 @@ mod tests {
         Ok(())
     }
 
-    /// A row wider than the bound cannot be split: the producer fails the query with a typed
-    /// `ResourcesExhausted`, instead of sending a message its consumer did not plan for.
+    /// A row wider than the bound cannot be split, but it is not refused: it is sent alone when
+    /// the worker's pool can reserve it (here the pool is unbounded), and every row arrives. The
+    /// typed refusal for a row the pool cannot reserve is covered by the unit tests of
+    /// `worker_service`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_row_wider_than_the_bound_is_resources_exhausted() -> Result<()> {
+    async fn a_row_wider_than_the_bound_is_sent_alone_when_the_pool_can_reserve_it() -> Result<()> {
         let (ctx, _workers, _) = start_localhost_context(2, DefaultSessionBuilder).await;
         bound_messages(&ctx, PAYLOAD_BYTES / 4)?;
         let file = register_wide(&ctx).await?;
         let result = run(&ctx).await;
         std::fs::remove_file(file)?;
-        let err = result.expect_err("a row above the message bound must fail the query");
-        assert!(
-            matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "expected ResourcesExhausted, got {err:?}"
-        );
+        let rows: usize = result?.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(rows, ROWS);
         Ok(())
     }
 

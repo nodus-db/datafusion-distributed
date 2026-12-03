@@ -61,11 +61,13 @@ extensions_options! {
         pub worker_connection_buffer_budget_bytes: usize, default = 64 * 1024 * 1024
         /// Upper bound, in bytes of data, of one batch a worker sends over a network boundary.
         /// A larger batch is split by rows into slices that fit (exact slice bytes, before the
-        /// Flight encoder). A single row larger than the bound cannot be split, and the producer
-        /// fails its stream with `ResourcesExhausted` rather than send a message its consumer did
-        /// not plan for. With it, the exchange memory of a connection is bounded by
-        /// `worker_connection_buffer_budget_bytes + max_message_bytes` on the consumer, and by
-        /// three messages per served partition on the producer (two queued, one in flight).
+        /// Flight encoder). A single row larger than the bound cannot be split: it is sent as one
+        /// message if the worker's memory pool can reserve its bytes (it is reserved while queued
+        /// and released when sent), and the producer fails its stream with `ResourcesExhausted`
+        /// only if the pool cannot. Without such a row, the exchange memory of a connection is
+        /// bounded by `worker_connection_buffer_budget_bytes + max_message_bytes` on the consumer,
+        /// and by three messages per served partition on the producer (two queued, one in flight);
+        /// a row above the bound counts at its own size in place of `max_message_bytes`.
         /// Set to 0 (the default) to send batches as they come.
         pub max_message_bytes: usize, default = 0
         /// Calculates the task count of the different stages at execution time, based on runtime

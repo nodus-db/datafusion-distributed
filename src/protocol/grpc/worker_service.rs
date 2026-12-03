@@ -179,7 +179,13 @@ impl pb::worker_service_server::WorkerService for Worker {
         // Merge all the per-partition streams into one. Each message in the stream is marked with
         // the original partition, so they can be reconstructed at the other side of the boundary.
         let memory_pool = Arc::clone(&task_ctx.runtime_env().memory_pool);
-        let stream = spawn_select_all(flight_streams, memory_pool, RECORD_BATCH_BUFFER_SIZE);
+        let stream = spawn_select_all(
+            flight_streams,
+            memory_pool,
+            RECORD_BATCH_BUFFER_SIZE,
+            max_msg,
+            pool_exhausted,
+        );
 
         Ok(Response::new(Box::pin(stream.map_err(|err| match err {
             FlightError::Tonic(status) => *status,
@@ -406,6 +412,12 @@ fn build_flight_data_stream(
     Ok(stream)
 }
 
+/// The error a producer stream ends with when the pool cannot reserve an oversized row: the
+/// typed `ResourcesExhausted`, as the status the consumer decodes.
+fn pool_exhausted(error: DataFusionError) -> FlightError {
+    FlightError::Tonic(Box::new(datafusion_error_to_tonic_status(error)))
+}
+
 /// [DistributedConfig::max_message_bytes]: the slices of one batch, in row order, of at most
 /// `max` bytes of data each (`ArrayData::get_slice_memory_size`, the bytes the slice itself
 /// covers; each [`Iterator::next`] holds one slice and the batch's untouched row ranges, which
@@ -415,8 +427,10 @@ fn build_flight_data_stream(
 /// array keeps all of its source's buffers, and a slice of a list, map, union or run-end array
 /// keeps all of its source's values, which would be encoded whole and which
 /// `get_slice_memory_size` counts whole. Only if the compacted batch is still over `max` is it
-/// halved by rows. A single row whose own bytes are over `max` cannot be split: the stream
-/// fails with `ResourcesExhausted` instead of sending a message its consumer did not plan for.
+/// halved by rows. A single row whose own bytes are over `max` cannot be split and is sent as
+/// one message: the row fits the statement, and whether the worker can hold it is the memory
+/// pool's answer, not this bound's (`spawn_select_all` reserves a message above the bound with
+/// `try_grow` and fails the stream with `ResourcesExhausted` only if the pool cannot).
 /// A row that fits is never refused. `0` sends every batch as it is.
 struct MessageSlices {
     pending: Vec<RecordBatch>,
@@ -453,14 +467,8 @@ impl MessageSlices {
             return Ok(Fit::Whole(batch));
         }
         let batch = compact_slice(batch)?;
-        let bytes = slice_bytes(&batch)?;
-        if bytes <= self.max {
+        if rows == 1 || slice_bytes(&batch)? <= self.max {
             Ok(Fit::Whole(batch))
-        } else if rows == 1 {
-            Err(DataFusionError::ResourcesExhausted(format!(
-                "a row of {bytes} bytes is larger than this exchange's {} byte message bound",
-                self.max
-            )))
         } else {
             let half = rows / 2;
             Ok(Fit::Halves(
@@ -623,8 +631,11 @@ fn garbage_collect_arrays(
 mod tests {
     use super::super::errors::map_status_to_datafusion_error;
     use super::super::spawn_select_all::spawn_select_all;
-    use super::{RECORD_BATCH_BUFFER_SIZE, build_flight_data_stream, split_to_message_bytes};
+    use super::{
+        RECORD_BATCH_BUFFER_SIZE, build_flight_data_stream, pool_exhausted, split_to_message_bytes,
+    };
     use arrow_flight::FlightData;
+    use arrow_flight::encode::FlightDataEncoder;
     use arrow_flight::error::FlightError;
     use datafusion::arrow::array::{
         Array, ArrayData, ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray, Int32Array,
@@ -639,9 +650,9 @@ mod tests {
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::common::DataFusionError;
     use datafusion::execution::SendableRecordBatchStream;
-    use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, UnboundedMemoryPool};
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-    use futures::{StreamExt, TryStreamExt};
+    use futures::{Stream, StreamExt, TryStreamExt};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -689,6 +700,25 @@ mod tests {
     fn binary(rows: usize, payload: usize) -> RecordBatch {
         let values = vec![vec![7u8; payload]; rows];
         batch_of("b", Arc::new(BinaryArray::from_iter_values(values.iter())))
+    }
+
+    /// `rows` rows of `bytes` pseudo-random bytes in a `Binary` column: no codec shrinks them,
+    /// so a message is as long on the wire as it is in memory.
+    fn noise(rows: usize, bytes: usize) -> RecordBatch {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let values: Vec<Vec<u8>> = (0..rows)
+            .map(|_| {
+                (0..bytes)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        (state >> 24) as u8
+                    })
+                    .collect()
+            })
+            .collect();
+        batch_of("n", Arc::new(BinaryArray::from_iter_values(values.iter())))
     }
 
     fn binary_view(rows: usize, payload: usize) -> RecordBatch {
@@ -1115,10 +1145,11 @@ mod tests {
         assert_eq!(concat_batches(&batch.schema(), &parts).unwrap(), batch);
     }
 
-    /// (f) A single row above the bound is `ResourcesExhausted`, in plain and nested columns:
-    /// its own bytes, not the bytes of what it was sliced from.
+    /// (f) A single row above the bound is not refused by the split: it is sent whole and
+    /// alone, in plain and nested columns, measured by its own bytes (the pool decides whether
+    /// the worker can hold it, `spawn_select_all`).
     #[test]
-    fn a_row_above_the_bound_is_resources_exhausted() {
+    fn a_row_above_the_bound_is_sent_whole_and_alone_in_plain_and_nested_columns() {
         let rows = [
             ("utf8", wide(4, 4096)),
             ("utf8_view", wide_view(4, 4096)),
@@ -1133,10 +1164,17 @@ mod tests {
             ("map_of_view", map_of_view(4, 100)),
         ];
         for (name, batch) in rows {
-            let err = split_to_message_bytes(batch, 1024).unwrap_err();
-            assert!(
-                matches!(err, DataFusionError::ResourcesExhausted(_)),
-                "{name}: {err:?}"
+            let parts = split_to_message_bytes(batch.clone(), 1024)
+                .unwrap_or_else(|err| panic!("{name}: a row was refused by the split: {err}"));
+            assert_eq!(parts.len(), 4, "{name}");
+            for part in &parts {
+                assert_eq!(part.num_rows(), 1, "{name}");
+                assert!(bytes(part) > 1024, "{name}: the row is not above the bound");
+            }
+            assert_eq!(
+                concat_batches(&batch.schema(), &parts).unwrap(),
+                batch,
+                "{name}"
             );
         }
     }
@@ -1195,6 +1233,40 @@ mod tests {
         max + IPC_FIXED + 2 * IPC_PER_NODE + 5 * IPC_PER_BUFFER
     }
 
+    /// The worker's merge of its partition streams, as `execute_task` builds it: over `pool`,
+    /// with `max` as the message bound.
+    fn merge(
+        encoders: Vec<FlightDataEncoder>,
+        pool: &Arc<dyn MemoryPool>,
+        max: usize,
+    ) -> impl Stream<Item = Result<FlightData, FlightError>> {
+        spawn_select_all(
+            encoders,
+            Arc::clone(pool),
+            RECORD_BATCH_BUFFER_SIZE,
+            max,
+            pool_exhausted,
+        )
+    }
+
+    /// Reads `merged` slowly (each poll comes after a pause that lets the producers fill their
+    /// channels): everything it yields, and the most `pool` held meanwhile.
+    async fn read_slowly(
+        merged: impl Stream<Item = Result<FlightData, FlightError>>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> (usize, Vec<Result<FlightData, FlightError>>) {
+        let mut merged = Box::pin(merged);
+        let (mut peak, mut items) = (0, Vec::new());
+        loop {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            peak = peak.max(pool.reserved());
+            match merged.next().await {
+                Some(item) => items.push(item),
+                None => return (peak, items),
+            }
+        }
+    }
+
     /// `streams` producers of `wide` batches, merged as the worker merges its partitions
     /// (`spawn_select_all` over one pool), read by a slow consumer: the most the pool held and
     /// the messages received.
@@ -1205,11 +1277,7 @@ mod tests {
                 build_flight_data_stream(stream_of(vec![wide(64, 1024); 20]), None, max).unwrap()
             })
             .collect();
-        let mut merged = Box::pin(spawn_select_all(
-            encoders,
-            Arc::clone(&pool),
-            RECORD_BATCH_BUFFER_SIZE,
-        ));
+        let mut merged = Box::pin(merge(encoders, &pool, max));
         let (mut peak, mut messages) = (0, 0);
         loop {
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1269,11 +1337,7 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        let mut merged = Box::pin(spawn_select_all(
-            encoders,
-            Arc::clone(&pool),
-            RECORD_BATCH_BUFFER_SIZE,
-        ));
+        let mut merged = Box::pin(merge(encoders, &pool, 16 * 1024));
         for _ in 0..3 {
             merged.next().await.unwrap().unwrap();
         }
@@ -1290,16 +1354,15 @@ mod tests {
         );
     }
 
-    /// (j) and (f) A row above the bound in the middle of a stream: the messages before it
+    /// (j) and (f) A row larger than the pool, in the middle of a stream: the messages before it
     /// arrive, then the stream ends with the typed `ResourcesExhausted` (through the status the
-    /// consumer decodes), and the pool returns to zero.
+    /// consumer decodes), because the pool cannot reserve the row, and the pool returns to zero.
     #[tokio::test]
-    async fn an_oversized_row_mid_stream_ends_it_typed_and_releases_the_pool() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let batches = vec![wide(8, 1024), wide(1, 40_000), wide(8, 1024)];
-        let encoder = build_flight_data_stream(stream_of(batches), None, 16 * 1024).unwrap();
-        let merged = spawn_select_all(vec![encoder], Arc::clone(&pool), RECORD_BATCH_BUFFER_SIZE);
-        let items: Vec<_> = merged.collect().await;
+    async fn a_row_larger_than_the_pool_ends_the_stream_typed_and_releases_the_pool() {
+        let pool = greedy(32 * 1024);
+        let batches = vec![wide(4, 1024), noise(1, 64 * 1024), wide(4, 1024)];
+        let encoder = build_flight_data_stream(stream_of(batches), None, 8 * 1024).unwrap();
+        let items: Vec<_> = merge(vec![encoder], &pool, 8 * 1024).collect().await;
         assert!(items.len() >= 2, "{} items", items.len());
         assert!(items[..items.len() - 1].iter().all(Result::is_ok));
         match items.into_iter().last().unwrap() {
@@ -1313,5 +1376,94 @@ mod tests {
             other => panic!("the stream did not end with the typed refusal: {other:?}"),
         }
         assert_eq!(settled(&pool).await, 0);
+    }
+
+    /// The statement budget and the planned message count of IR9 L3 (a wide plan): the
+    /// per-message share is `BUDGET / 4 / 180`, about 23 KiB.
+    const BUDGET: usize = 16 * 1024 * 1024;
+    const SHARE: usize = BUDGET / 4 / 180;
+
+    fn greedy(limit: usize) -> Arc<dyn MemoryPool> {
+        Arc::new(GreedyMemoryPool::new(limit))
+    }
+
+    /// (f) Main 2648: a row of twice the per-message share at a 16 MiB budget fits the
+    /// statement, so it is sent, whole and alone, in every codec: it is reserved in the pool
+    /// while it is queued and the pool is back to zero after the send. (The row is random bytes,
+    /// so no codec shrinks it below the share.)
+    #[tokio::test]
+    async fn a_row_of_twice_the_message_share_is_sent_when_the_pool_can_reserve_it() {
+        let row = noise(1, 2 * SHARE);
+        for compression in CODECS {
+            let pool = greedy(BUDGET);
+            let batches = vec![wide(8, 1024), row.clone(), wide(8, 1024)];
+            let encoder = build_flight_data_stream(stream_of(batches), compression, SHARE).unwrap();
+            let (peak, items) = read_slowly(merge(vec![encoder], &pool, SHARE), &pool).await;
+            let sent: Vec<FlightData> = items
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|err| panic!("{compression:?}: the row was refused: {err:?}"));
+            let wire = wire_bytes_per_slice(&sent);
+            assert_eq!(wire.len(), 3, "{compression:?}");
+            assert!(
+                wire[1] >= 2 * SHARE,
+                "{compression:?}: the row went as {} bytes",
+                wire[1]
+            );
+            assert!(
+                peak >= wire[1],
+                "{compression:?}: the row was not reserved: the pool peaked at {peak}"
+            );
+            assert_eq!(
+                settled(&pool).await,
+                0,
+                "{compression:?}: bytes left in the pool"
+            );
+        }
+    }
+
+    /// `streams` producers of ten `row` byte rows each, merged over `pool` and read slowly:
+    /// the most the pool held, and what the consumer got.
+    async fn oversized_streams(
+        streams: usize,
+        row: usize,
+        max: usize,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> (usize, Vec<Result<FlightData, FlightError>>) {
+        let encoders = (0..streams)
+            .map(|_| {
+                build_flight_data_stream(stream_of(vec![noise(1, row); 10]), None, max).unwrap()
+            })
+            .collect();
+        read_slowly(merge(encoders, pool, max), pool).await
+    }
+
+    /// (h) Main 2648: rows above the bound, from several streams of one worker at once, never
+    /// hold more than the pool can reserve (a schema message of each stream is below the bound
+    /// and grows unchecked: that is the slack). The streams the pool cannot serve end typed;
+    /// the others deliver rows; the pool returns to zero. Without the pool's check the same
+    /// streams hold several times the limit.
+    #[tokio::test]
+    async fn oversized_rows_from_many_streams_never_hold_more_than_the_pool() {
+        let (streams, row, max) = (8, 40 * 1024, 16 * 1024);
+        let limit = 6 * (row + 1024);
+        let slack = streams * 4096;
+        let pool = greedy(limit);
+        let (peak, items) = oversized_streams(streams, row, max, &pool).await;
+        assert!(peak <= limit + slack, "the pool held {peak} of {limit}");
+        assert!(items.iter().any(Result::is_err), "no stream was refused");
+        let sent: Vec<FlightData> = items
+            .iter()
+            .filter_map(|i| i.as_ref().ok().cloned())
+            .collect();
+        assert!(!wire_bytes_per_slice(&sent).is_empty(), "no row was sent");
+        assert_eq!(settled(&pool).await, 0);
+
+        let unbounded: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let (demand, _) = oversized_streams(streams, row, max, &unbounded).await;
+        assert!(
+            demand > limit + slack,
+            "the streams only asked for {demand} bytes: the limit of {limit} is not what held them"
+        );
     }
 }
