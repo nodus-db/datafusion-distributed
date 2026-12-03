@@ -19,15 +19,22 @@ const TASK_CACHE_TTI: Duration = Duration::from_mins(10);
 pub(crate) type ResultTaskData = Result<TaskData, Arc<DataFusionError>>;
 pub(crate) type TaskDataEntries = Cache<TaskKey, Arc<SingleWriteMultiRead<ResultTaskData>>>;
 
+/// The reason a request for a task is refused when the worker holds its cap of task entries: the
+/// message of the `ResourcesExhausted` error starts with it, then `: cap=<n> held=<n>`. A stable
+/// token for callers to match on.
+pub const WORKER_TASK_ENTRIES_EXHAUSTED: &str = "worker_task_entries_exhausted";
+
 /// The number of task entries a worker's cache holds, and the most it may hold. A request for a
 /// key the cache does not hold is refused once the count is at the cap; a key it holds is never
 /// refused and no entry is evicted to make room, so a plan that is set is never lost to the cap.
 ///
 /// The count is kept here, not read from the cache (whose `entry_count` lags its writes): it goes
-/// up in the same compute operation that puts an entry, and down where one is removed, so it is
-/// exact for the entries put and not removed. An entry that the idle timeout expired is counted
-/// until the cache's next maintenance pass delivers its removal; until then the count is above the
-/// cache's, so the refusal errs toward the cap, never past it.
+/// up in the same compute operation that puts an entry, and down once per entry, where the entry
+/// is removed (a flag on the entry makes the first of the removing paths the only one that
+/// uncounts). It is exact for the entries put and not removed. An entry that the idle timeout
+/// expired is counted until the cache's next maintenance pass delivers its removal; until then
+/// the count is above the cache's, so the refusal errs toward the cap, never past it. A cap of 0
+/// is no cap.
 pub(crate) struct TaskEntryBudget {
     cap: Option<usize>,
     held: AtomicUsize,
@@ -60,6 +67,21 @@ impl TaskEntryBudget {
             });
     }
 
+    /// Uncounts `entry` unless something already has: its flag says whether the budget counts it.
+    fn uncount(&self, entry: &SingleWriteMultiRead<ResultTaskData>) {
+        if entry.take_counted() {
+            self.release();
+        }
+    }
+
+    /// The cache's eviction listener: an entry that the idle timeout expired leaves the count. The
+    /// other removals (a guard's, the coordinator stream's) uncount where they remove.
+    fn uncount_on_expiry(&self, entry: &SingleWriteMultiRead<ResultTaskData>, cause: RemovalCause) {
+        if cause == RemovalCause::Expired {
+            self.uncount(entry);
+        }
+    }
+
     pub(crate) fn held(&self) -> usize {
         self.held.load(Ordering::Acquire)
     }
@@ -68,7 +90,7 @@ impl TaskEntryBudget {
     /// starts with the stable reason `worker_task_entries_exhausted`.
     fn refusal(&self) -> DataFusionError {
         DataFusionError::ResourcesExhausted(format!(
-            "worker_task_entries_exhausted: cap={} held={}",
+            "{WORKER_TASK_ENTRIES_EXHAUSTED}: cap={} held={}",
             self.cap.unwrap_or(usize::MAX),
             self.held()
         ))
@@ -83,12 +105,7 @@ pub(crate) fn new_task_data_entries(
     let budget = Arc::clone(budget);
     Cache::builder()
         .time_to_idle(time_to_idle)
-        .eviction_listener(move |_key, _entry, cause| {
-            // The other removals (a guard's, the coordinator stream's) uncount where they remove.
-            if cause == RemovalCause::Expired {
-                budget.release();
-            }
-        })
+        .eviction_listener(move |_key, entry, cause| budget.uncount_on_expiry(&entry, cause))
         .build()
 }
 
@@ -98,8 +115,8 @@ pub(crate) async fn remove_task_entry(
     budget: &TaskEntryBudget,
     key: &TaskKey,
 ) {
-    if entries.remove(key).await.is_some() {
-        budget.release();
+    if let Some(entry) = entries.remove(key).await {
+        budget.uncount(&entry);
     }
 }
 
@@ -139,6 +156,7 @@ impl TaskEntryGuard {
                     }
                     None if budget.try_acquire() => {
                         let entry = Arc::<SingleWriteMultiRead<_>>::default();
+                        entry.mark_counted();
                         entry.hold();
                         Op::Put(entry)
                     }
@@ -185,7 +203,7 @@ impl Drop for TaskEntryGuard {
                 })
                 .await;
             if matches!(removed, CompResult::Removed(_)) {
-                budget.release();
+                budget.uncount(&entry);
             }
         });
     }
@@ -254,14 +272,16 @@ impl Worker {
 
     /// Caps the task entries this worker holds. Once it holds `max_task_entries`, a request for a
     /// task it does not hold is refused with `ResourcesExhausted` whose message starts with
-    /// `worker_task_entries_exhausted`; a task it holds is still served, and no entry is
+    /// [`WORKER_TASK_ENTRIES_EXHAUSTED`]; a task it holds is still served, and no entry is
     /// evicted to make room. Use it with the planner's `max_stages_per_statement`: the cap a
     /// deployment needs is `coordinators * concurrent statements * max_stages_per_statement`
     /// (a worker runs at most one task of a stage per request).
     ///
-    /// Defaults to no cap. Call it on a new worker: it replaces the entry cache.
+    /// 0 is no cap, as it is the default. Call it on a new worker: it replaces the entry cache.
     pub fn with_max_task_entries(mut self, max_task_entries: usize) -> Self {
-        let budget = Arc::new(TaskEntryBudget::new(Some(max_task_entries)));
+        let budget = Arc::new(TaskEntryBudget::new(
+            Some(max_task_entries).filter(|cap| *cap != 0),
+        ));
         self.task_data_entries = Arc::new(new_task_data_entries(&budget, TASK_CACHE_TTI));
         self.task_entry_budget = budget;
         self
@@ -302,6 +322,8 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moka::Expiry;
+    use std::time::Instant;
     use uuid::Uuid;
 
     fn new_key() -> TaskKey {
@@ -330,6 +352,43 @@ mod tests {
         let budget = Arc::new(TaskEntryBudget::new(cap));
         let entries = Arc::new(new_task_data_entries(&budget, TASK_CACHE_TTI));
         (entries, budget)
+    }
+
+    /// Expiry with no clock to move: the entry of one key expires 1 ms after it is put, every other
+    /// entry after an hour. A cell only waits for the first to have passed (a sleep of many
+    /// times 1 ms) and never for the second to come, so load cannot flip its outcome.
+    struct ExpireShortFor(TaskKey);
+
+    impl Expiry<TaskKey, Arc<SingleWriteMultiRead<ResultTaskData>>> for ExpireShortFor {
+        fn expire_after_create(
+            &self,
+            key: &TaskKey,
+            _entry: &Arc<SingleWriteMultiRead<ResultTaskData>>,
+            _created_at: Instant,
+        ) -> Option<Duration> {
+            Some(if *key == self.0 {
+                Duration::from_millis(1)
+            } else {
+                Duration::from_secs(3600)
+            })
+        }
+    }
+
+    /// A cache whose entries expire as [`ExpireShortFor`] says, with the worker's own eviction
+    /// listener ([`TaskEntryBudget::uncount_on_expiry`]).
+    fn entries_expiring_short_for(
+        budget: &Arc<TaskEntryBudget>,
+        short: TaskKey,
+    ) -> Arc<TaskDataEntries> {
+        let budget = Arc::clone(budget);
+        Arc::new(
+            Cache::builder()
+                .expire_after(ExpireShortFor(short))
+                .eviction_listener(move |_key, entry, cause| {
+                    budget.uncount_on_expiry(&entry, cause)
+                })
+                .build(),
+        )
     }
 
     /// Sets the plan of an entry, as a coordinator that then stalls does: its stream neither ends
@@ -394,6 +453,10 @@ mod tests {
         const BUDGET: usize = STATEMENTS * STAGES_PER_STATEMENT;
         const STALLED: usize = 10 * BUDGET;
         let (entries, budget) = new_entries(Some(BUDGET));
+        assert_eq!(
+            WORKER_TASK_ENTRIES_EXHAUSTED,
+            "worker_task_entries_exhausted"
+        );
 
         let mut guards = vec![];
         let mut refusals = 0;
@@ -405,7 +468,9 @@ mod tests {
                 }
                 Err(DataFusionError::ResourcesExhausted(reason)) => {
                     assert!(
-                        reason.starts_with("worker_task_entries_exhausted: cap=12 held=12"),
+                        reason.starts_with(&format!(
+                            "{WORKER_TASK_ENTRIES_EXHAUSTED}: cap=12 held=12"
+                        )),
                         "the refusal has no stable reason: {reason}"
                     );
                     refusals += 1;
@@ -511,27 +576,22 @@ mod tests {
         );
     }
 
-    /// MF-F3 cell (d): an entry the idle timeout expires is uncounted, so a worker whose stalled
-    /// coordinators are gone admits new tasks again.
+    /// MF-F3 cell (d): an entry the idle timeout expired is uncounted although no one removed it,
+    /// so a worker whose stalled coordinators are gone admits new tasks again.
     #[tokio::test]
     async fn f3_an_entry_the_idle_timeout_expired_is_uncounted() {
         let budget = Arc::new(TaskEntryBudget::new(Some(1)));
-        let entries = Arc::new(new_task_data_entries(&budget, Duration::from_millis(50)));
-        let guard = TaskEntryGuard::get(&entries, &budget, new_key())
-            .await
-            .unwrap();
+        let short = new_key();
+        let entries = entries_expiring_short_for(&budget, short);
+        let guard = TaskEntryGuard::get(&entries, &budget, short).await.unwrap();
         set_stalled(&guard);
         drop(guard);
-        assert!(
-            TaskEntryGuard::get(&entries, &budget, new_key())
-                .await
-                .is_err()
-        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
 
         tokio::time::timeout(Duration::from_secs(10), async {
             while budget.held() != 0 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
                 entries.run_pending_tasks().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
@@ -541,5 +601,55 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    /// MF-F3 cell (e): an entry past its idle time that the cache has not evicted yet is uncounted
+    /// once when its coordinator's stream ends: `Cache::remove` returns it and the eviction
+    /// listener reports it expired, two paths to one uncount. No cache call runs between the
+    /// entry's creation and the removal, so nothing evicts it first; the live entry stays counted.
+    #[tokio::test]
+    async fn f3_an_expired_entry_the_cache_has_not_evicted_is_uncounted_once_by_the_stream_end() {
+        let budget = Arc::new(TaskEntryBudget::new(Some(2)));
+        let (live_key, expired_key) = (new_key(), new_key());
+        let entries = entries_expiring_short_for(&budget, expired_key);
+        let live = TaskEntryGuard::get(&entries, &budget, live_key)
+            .await
+            .unwrap();
+        let expired = TaskEntryGuard::get(&entries, &budget, expired_key)
+            .await
+            .unwrap();
+        set_stalled(&expired);
+        drop(expired);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(budget.held(), 2, "nothing has removed an entry yet");
+
+        remove_task_entry(&entries, &budget, &expired_key).await;
+        entries.run_pending_tasks().await;
+
+        assert_eq!(
+            budget.held(),
+            1,
+            "the expired entry was uncounted twice, or the live one went with it"
+        );
+        assert!(is_cached(&entries, live_key, &live).await);
+    }
+
+    /// MF-F3 cell (f): a cap of 0 is no cap: it admits every task, as the default worker does.
+    #[tokio::test]
+    async fn f3_a_cap_of_zero_is_no_cap() {
+        let worker = Worker::default().with_max_task_entries(0);
+        let mut guards = vec![];
+        for _ in 0..50 {
+            guards.push(
+                TaskEntryGuard::get(
+                    &worker.task_data_entries,
+                    &worker.task_entry_budget,
+                    new_key(),
+                )
+                .await
+                .expect("a cap of 0 refuses nothing"),
+            );
+        }
+        assert_eq!(worker.task_entry_budget.held(), 50);
     }
 }

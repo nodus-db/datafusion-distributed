@@ -1,5 +1,5 @@
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -15,6 +15,9 @@ pub struct SingleWriteMultiRead<T: Clone> {
     rx: watch::Receiver<Option<T>>,
     /// Requests holding this, counted by `TaskEntryGuard`.
     holders: AtomicUsize,
+    /// Whether the worker's entry budget counts this entry; taken (swapped to false) by whoever
+    /// uncounts it, so an entry is uncounted once however many paths remove it.
+    counted: AtomicBool,
 }
 
 impl<T: Clone> Default for SingleWriteMultiRead<T> {
@@ -49,6 +52,7 @@ impl<T: Clone> SingleWriteMultiRead<T> {
             tx,
             rx,
             holders: AtomicUsize::new(0),
+            counted: AtomicBool::new(false),
         }
     }
 
@@ -60,6 +64,17 @@ impl<T: Clone> SingleWriteMultiRead<T> {
     /// Uncounts one holder, returning how many are left.
     pub(crate) fn release(&self) -> usize {
         self.holders.fetch_sub(1, Ordering::Relaxed) - 1
+    }
+
+    /// Marks this entry as counted by the worker's entry budget.
+    pub(crate) fn mark_counted(&self) {
+        self.counted.store(true, Ordering::Release);
+    }
+
+    /// Whether the caller is the first to uncount this entry: true once after
+    /// [`Self::mark_counted`], false for every later call and for an entry never counted.
+    pub(crate) fn take_counted(&self) -> bool {
+        self.counted.swap(false, Ordering::AcqRel)
     }
 
     /// Write the value. Only the first call is meaningful;

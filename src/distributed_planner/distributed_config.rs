@@ -47,11 +47,14 @@ extensions_options! {
         /// If set to 0, this value is the number of workers returned by the provided `WorkerResolver`.
         /// It defaults to 0.
         pub max_tasks_per_stage: usize, default = 0
-        /// Upper bound on the number of stages (network boundaries) one statement's distributed
-        /// plan may have. A plan that needs more is refused at planning, before any task is
-        /// placed, with `ResourcesExhausted` whose message starts with
-        /// `plan_stage_limit_exceeded`. It bounds the plan size and so the task entries one
-        /// statement can hold on a worker (see `Worker::with_max_task_entries`).
+        /// Upper bound on the number of network boundaries one statement's distributed plan may
+        /// inject (each becomes a stage; boundaries between single-task stages that are later
+        /// elided count too, so this is at least the stages that survive). A plan that needs
+        /// more is refused at planning, before the stage past the limit is built, with
+        /// `ResourcesExhausted` whose message starts with `plan_stage_limit_exceeded`. With the
+        /// dynamic planner the stages below the limit were already sent to workers when the
+        /// refusal comes. It bounds the plan size and so the task entries one statement can
+        /// hold on a worker (see `Worker::with_max_task_entries`).
         /// Set to 0 (the default) for no limit.
         pub max_stages_per_statement: usize, default = 0
         /// Enable the PartialReduce optimization, which inserts an extra aggregation pass

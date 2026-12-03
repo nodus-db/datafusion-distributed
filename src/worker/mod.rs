@@ -16,4 +16,4 @@ pub use session_builder::{
     WorkerQueryContext, WorkerSessionBuilder,
 };
 pub use task_data::TaskData;
-pub use worker_service::Worker;
+pub use worker_service::{WORKER_TASK_ENTRIES_EXHAUSTED, Worker};

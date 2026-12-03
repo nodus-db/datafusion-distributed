@@ -172,6 +172,11 @@ pub(crate) struct InjectNetworkBoundaryContext<'a> {
     stage_id: &'a AtomicUsize,
 }
 
+/// The reason a statement's plan is refused for having more network boundaries than
+/// `max_stages_per_statement`: the message of the `ResourcesExhausted` error starts with it, then
+/// `: stage=<id> limit=<n>`. A stable token for callers to match on.
+pub const PLAN_STAGE_LIMIT_EXCEEDED: &str = "plan_stage_limit_exceeded";
+
 impl<'a> InjectNetworkBoundaryContext<'a> {
     pub(crate) fn max_tasks(&self) -> Result<usize> {
         Ok(match self.d_cfg.max_tasks_per_stage {
@@ -212,14 +217,16 @@ impl<'a> InjectNetworkBoundaryContext<'a> {
         Ok(task_count)
     }
 
-    /// The next stage id (1, 2, ...). A plan with a stage above `max_stages_per_statement` is
-    /// refused here, before the stage is built, so no task of it is ever placed.
+    /// The next stage id (1, 2, ...). A plan with a boundary above `max_stages_per_statement` is
+    /// refused here, before that stage is built. With the static planner no task has been placed
+    /// yet; with the dynamic planner the stages below the limit were already sent to workers as
+    /// they were built, and their entries leave with the coordinator's stream.
     fn fetch_add_stage_id(&self) -> Result<usize> {
         let id = self.stage_id.fetch_add(1, Ordering::Acquire);
         let limit = self.d_cfg.max_stages_per_statement;
         if limit != 0 && id > limit {
             return Err(DataFusionError::ResourcesExhausted(format!(
-                "plan_stage_limit_exceeded: stage={id} limit={limit}"
+                "{PLAN_STAGE_LIMIT_EXCEEDED}: stage={id} limit={limit}"
             )));
         }
         Ok(id)
@@ -1382,9 +1389,13 @@ mod tests {
             (1..=100).collect::<Vec<_>>()
         );
         assert_eq!(ask_stage_ids(3, 3).unwrap(), vec![1, 2, 3]);
+        assert_eq!(PLAN_STAGE_LIMIT_EXCEEDED, "plan_stage_limit_exceeded");
         match ask_stage_ids(3, 4) {
             Err(DataFusionError::ResourcesExhausted(reason)) => {
-                assert_eq!(reason, "plan_stage_limit_exceeded: stage=4 limit=3");
+                assert_eq!(
+                    reason,
+                    format!("{PLAN_STAGE_LIMIT_EXCEEDED}: stage=4 limit=3")
+                );
             }
             other => {
                 panic!("the stage past the limit is not refused with the typed reason: {other:?}")

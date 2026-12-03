@@ -493,6 +493,20 @@ pub trait DistributedExt: Sized {
         max_tasks_per_stage: usize,
     ) -> Result<(), DataFusionError>;
 
+    /// Sets the most network boundaries (stages) one statement's distributed plan may have. A
+    /// plan that needs more is refused at planning with `ResourcesExhausted` whose message
+    /// starts with [`crate::PLAN_STAGE_LIMIT_EXCEEDED`]. 0 (the default) is no limit.
+    fn with_distributed_max_stages_per_statement(
+        self,
+        max_stages_per_statement: usize,
+    ) -> Result<Self, DataFusionError>;
+
+    /// Same as [DistributedExt::with_distributed_max_stages_per_statement] but with an in-place mutation.
+    fn set_distributed_max_stages_per_statement(
+        &mut self,
+        max_stages_per_statement: usize,
+    ) -> Result<(), DataFusionError>;
+
     /// Enables or disables the PartialReduce optimization, which inserts an extra aggregation
     /// pass above hash RepartitionExec before network shuffles to reduce shuffle data size.
     /// Disabled by default because its effectiveness is workload-dependent: it helps when
@@ -857,6 +871,15 @@ impl DistributedExt for SessionConfig {
         Ok(())
     }
 
+    fn set_distributed_max_stages_per_statement(
+        &mut self,
+        max_stages_per_statement: usize,
+    ) -> Result<(), DataFusionError> {
+        let d_cfg = DistributedConfig::from_config_options_mut(self.options_mut())?;
+        d_cfg.max_stages_per_statement = max_stages_per_statement;
+        Ok(())
+    }
+
     fn set_distributed_partial_reduce(&mut self, enabled: bool) -> Result<(), DataFusionError> {
         let d_cfg = DistributedConfig::from_config_options_mut(self.options_mut())?;
         d_cfg.partial_reduce = enabled;
@@ -981,6 +1004,10 @@ impl DistributedExt for SessionConfig {
             #[call(set_distributed_max_tasks_per_stage)]
             #[expr($?;Ok(self))]
             fn with_distributed_max_tasks_per_stage(mut self, max_tasks_per_stage: usize) -> Result<Self, DataFusionError>;
+
+            #[call(set_distributed_max_stages_per_statement)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_max_stages_per_statement(mut self, max_stages_per_statement: usize) -> Result<Self, DataFusionError>;
 
             #[call(set_distributed_partial_reduce)]
             #[expr($?;Ok(self))]
@@ -1114,6 +1141,11 @@ impl DistributedExt for SessionStateBuilder {
             #[call(set_distributed_max_tasks_per_stage)]
             #[expr($?;Ok(self))]
             fn with_distributed_max_tasks_per_stage(mut self, max_tasks_per_stage: usize) -> Result<Self, DataFusionError>;
+
+            fn set_distributed_max_stages_per_statement(&mut self, max_stages_per_statement: usize) -> Result<(), DataFusionError>;
+            #[call(set_distributed_max_stages_per_statement)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_max_stages_per_statement(mut self, max_stages_per_statement: usize) -> Result<Self, DataFusionError>;
 
             fn set_distributed_partial_reduce(&mut self, enabled: bool) -> Result<(), DataFusionError>;
             #[call(set_distributed_partial_reduce)]
@@ -1265,6 +1297,11 @@ impl DistributedExt for SessionState {
             #[expr($?;Ok(self))]
             fn with_distributed_max_tasks_per_stage(mut self, max_tasks_per_stage: usize) -> Result<Self, DataFusionError>;
 
+            fn set_distributed_max_stages_per_statement(&mut self, max_stages_per_statement: usize) -> Result<(), DataFusionError>;
+            #[call(set_distributed_max_stages_per_statement)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_max_stages_per_statement(mut self, max_stages_per_statement: usize) -> Result<Self, DataFusionError>;
+
             fn set_distributed_partial_reduce(&mut self, enabled: bool) -> Result<(), DataFusionError>;
             #[call(set_distributed_partial_reduce)]
             #[expr($?;Ok(self))]
@@ -1407,6 +1444,11 @@ impl DistributedExt for SessionContext {
             #[call(set_distributed_max_tasks_per_stage)]
             #[expr($?;Ok(self))]
             fn with_distributed_max_tasks_per_stage(self, max_tasks_per_stage: usize) -> Result<Self, DataFusionError>;
+
+            fn set_distributed_max_stages_per_statement(&mut self, max_stages_per_statement: usize) -> Result<(), DataFusionError>;
+            #[call(set_distributed_max_stages_per_statement)]
+            #[expr($?;Ok(self))]
+            fn with_distributed_max_stages_per_statement(self, max_stages_per_statement: usize) -> Result<Self, DataFusionError>;
 
             fn set_distributed_partial_reduce(&mut self, enabled: bool) -> Result<(), DataFusionError>;
             #[call(set_distributed_partial_reduce)]

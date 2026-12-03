@@ -21,7 +21,8 @@ pub use arrow_ipc::CompressionType;
 pub use coordinator::DistributedExec;
 pub use distributed_ext::{DistributedExt, DistributedGetterExt};
 pub use distributed_planner::{
-    DistributedConfig, NetworkBoundary, NetworkBoundaryExt, ProducerHead, SessionStateBuilderExt,
+    DistributedConfig, NetworkBoundary, NetworkBoundaryExt, PLAN_STAGE_LIMIT_EXCEEDED,
+    ProducerHead, SessionStateBuilderExt,
 };
 pub use events::{
     DesiredTaskCountEvent, DesiredTaskCountEventResponse, DesiredTaskCountHandler, RouteTasksEvent,
@@ -66,7 +67,7 @@ pub use work_unit_feed::{
 };
 pub use worker::{
     DefaultSessionBuilder, MappedWorkerSessionBuilder, MappedWorkerSessionBuilderExt, TaskData,
-    Worker, WorkerQueryContext, WorkerSessionBuilder,
+    WORKER_TASK_ENTRIES_EXHAUSTED, Worker, WorkerQueryContext, WorkerSessionBuilder,
 };
 
 #[cfg(any(feature = "integration", test))]
