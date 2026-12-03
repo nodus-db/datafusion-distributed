@@ -478,11 +478,20 @@ fn garbage_collect_arrays(
 
 #[cfg(test)]
 mod tests {
-    use super::split_to_message_bytes;
-    use datafusion::arrow::array::{Array, Int64Array, StringArray, StringViewArray};
+    use super::{build_flight_data_stream, split_to_message_bytes};
+    use arrow_flight::FlightData;
+    use datafusion::arrow::array::{
+        Array, ArrayData, ArrayRef, Int64Array, ListArray, StringArray, StringViewArray,
+        StructArray,
+    };
     use datafusion::arrow::compute::concat_batches;
+    use datafusion::arrow::datatypes::{Field, Int64Type};
+    use datafusion::arrow::ipc::{CompressionType, MessageHeader, root_as_message};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::common::DataFusionError;
+    use datafusion::execution::SendableRecordBatchStream;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use futures::TryStreamExt;
     use std::sync::Arc;
 
     fn wide(rows: usize, payload: usize) -> RecordBatch {
@@ -564,5 +573,117 @@ mod tests {
             matches!(err, DataFusionError::ResourcesExhausted(_)),
             "{err:?}"
         );
+    }
+
+    /// `rows` lists of `per_row` Int64 values each: a sliced list array still counts its whole
+    /// child in `get_slice_memory_size`.
+    fn list_array(rows: usize, per_row: usize) -> ListArray {
+        let per = per_row as i64;
+        ListArray::from_iter_primitive::<Int64Type, _, _>(
+            (0..rows as i64).map(|r| Some((0..per).map(move |v| Some(r * per + v)))),
+        )
+    }
+
+    fn list_batch(rows: usize, per_row: usize) -> RecordBatch {
+        RecordBatch::try_from_iter([("l", Arc::new(list_array(rows, per_row)) as ArrayRef)])
+            .unwrap()
+    }
+
+    /// The same lists one level down, in a struct: slicing a struct slices its children, but not
+    /// a list child's own values.
+    fn struct_of_list_batch(rows: usize, per_row: usize) -> RecordBatch {
+        let list = list_array(rows, per_row);
+        let field = Arc::new(Field::new("l", list.data_type().clone(), true));
+        let array = StructArray::from(vec![(field, Arc::new(list) as ArrayRef)]);
+        RecordBatch::try_from_iter([("s", Arc::new(array) as ArrayRef)]).unwrap()
+    }
+
+    /// A row of a list column that fits the bound is not refused: a slice of a list array is
+    /// measured by its own values, not by the whole child it was cut from.
+    #[test]
+    fn a_list_column_whose_rows_fit_is_split_not_refused() {
+        let max = 1024;
+        for batch in [list_batch(64, 16), struct_of_list_batch(64, 16)] {
+            // 16 Int64 values and an offset are about 140 bytes: one row fits many times over.
+            assert!(
+                slice_bytes(&batch.slice(0, 1)) > max,
+                "premise: a bare slice counts the whole child"
+            );
+            let parts = split_to_message_bytes(batch.clone(), max).unwrap();
+            assert!(parts.len() > 1);
+            assert!(parts.iter().all(|part| slice_bytes(part) <= max));
+            assert_eq!(concat_batches(&batch.schema(), &parts).unwrap(), batch);
+        }
+    }
+
+    /// Nodes and buffers an IPC record-batch message describes for `data`: one node per array
+    /// and child, one validity buffer plus the data buffers of each.
+    fn ipc_nodes_and_buffers(data: &ArrayData) -> (usize, usize) {
+        let (mut nodes, mut buffers) = (1, data.buffers().len() + 1);
+        for child in data.child_data() {
+            let (n, b) = ipc_nodes_and_buffers(child);
+            nodes += n;
+            buffers += b;
+        }
+        (nodes, buffers)
+    }
+
+    /// The wire size of a message is its slice's bytes plus the IPC framing, which the bound does
+    /// not count. Framing, from the IPC format (arrow-ipc `IpcWriteOptions::default`, alignment
+    /// 64): per buffer a 16 byte buffer descriptor in the metadata, up to 63 bytes of padding to
+    /// the 64 byte alignment and, when compressed, an 8 byte uncompressed-length prefix; per
+    /// node a 16 byte field node and an 8 byte variadic-count slot (view columns); and a fixed
+    /// part for the flatbuffer `Message` and `RecordBatch` tables (a few dozen bytes each) and
+    /// the header's own alignment padding, bounded here by 256.
+    const IPC_FIXED: usize = 256;
+    const IPC_PER_NODE: usize = 16 + 8;
+    const IPC_PER_BUFFER: usize = 16 + 63 + 8;
+
+    /// Every message the real encoder produces for the split slices stays within the bound plus
+    /// its framing, and the encoder sends one message per slice (it does not split again).
+    #[tokio::test]
+    async fn an_encoded_slice_is_within_the_bound_plus_the_ipc_framing() {
+        let max = 64 * 1024;
+        let batches = [
+            wide(300, 1024),
+            wide_view(300, 1024),
+            list_batch(512, 16),
+            struct_of_list_batch(512, 16),
+        ];
+        for compression in [None, Some(CompressionType::ZSTD)] {
+            for batch in &batches {
+                let parts = split_to_message_bytes(batch.clone(), max).unwrap();
+                let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+                    batch.schema(),
+                    futures::stream::iter(vec![Ok::<_, DataFusionError>(batch.clone())]),
+                ));
+                let sent: Vec<FlightData> = build_flight_data_stream(stream, compression, max)
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                let messages: Vec<&FlightData> = sent
+                    .iter()
+                    .filter(|data| {
+                        root_as_message(&data.data_header).unwrap().header_type()
+                            == MessageHeader::RecordBatch
+                    })
+                    .collect();
+                assert_eq!(messages.len(), parts.len(), "one message per slice");
+                for (message, part) in messages.iter().zip(&parts) {
+                    let (nodes, buffers) = part
+                        .columns()
+                        .iter()
+                        .map(|column| ipc_nodes_and_buffers(&column.to_data()))
+                        .fold((0, 0), |(n, b), (cn, cb)| (n + cn, b + cb));
+                    let framing = IPC_FIXED + nodes * IPC_PER_NODE + buffers * IPC_PER_BUFFER;
+                    let wire = message.data_header.len() + message.data_body.len();
+                    assert!(
+                        wire <= max + framing,
+                        "{compression:?}: a message of {wire} bytes exceeds {max} + {framing} framing"
+                    );
+                }
+            }
+        }
     }
 }
