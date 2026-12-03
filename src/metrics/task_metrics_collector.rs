@@ -339,10 +339,13 @@ mod tests {
         )
         .await
         .unwrap();
+        // The planner wraps the file scan in a `DistributedLeafExec` (a leaf: `children()` is empty
+        // and `name()` is "DistributedLeafExec"), so a plain `DataSourceExec` is never a node of
+        // the plan; the leaf carries the scan's metrics.
         let mut scans = 0;
         rewritten
             .apply(|node| {
-                if node.name() == "DataSourceExec" {
+                if node.name() == "DistributedLeafExec" {
                     scans += 1;
                     let metrics = node.metrics().unwrap_or_default();
                     assert!(
