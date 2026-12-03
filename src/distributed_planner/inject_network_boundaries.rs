@@ -1352,6 +1352,46 @@ mod tests {
         Some(Ok(DesiredTaskCountEventResponse::maximum(1)))
     }
 
+    /// The first `asks` stage ids a plan asks for under a stage limit, or the refusal that ends them.
+    fn ask_stage_ids(limit: usize, asks: usize) -> Result<Vec<usize>> {
+        let session_config = SessionConfig::new();
+        let d_cfg = DistributedConfig {
+            max_stages_per_statement: limit,
+            ..Default::default()
+        };
+        let ctx = InjectNetworkBoundaryContext {
+            cfg: &session_config,
+            d_cfg: &d_cfg,
+            worker_resolver: WorkerResolverExtension::from_session_config(&session_config),
+            task_counts: &Mutex::new(HashMap::new()),
+            query_id: Uuid::new_v4(),
+            stage_id: &AtomicUsize::new(1),
+            nb_builder: &CardinalityBasedNetworkBoundaryBuilder,
+        };
+        (0..asks).map(|_| ctx.fetch_add_stage_id()).collect()
+    }
+
+    /// MF-F3 stage limit (reads no table): the stage that passes `max_stages_per_statement` is
+    /// refused with the typed reason before it is built, a plan within the limit is not, and the
+    /// limit 0 refuses none. `_inject_network_boundaries` asks this method for every stage id and
+    /// propagates its error.
+    #[test]
+    fn the_stage_limit_refuses_the_stage_that_passes_it() {
+        assert_eq!(
+            ask_stage_ids(0, 100).unwrap(),
+            (1..=100).collect::<Vec<_>>()
+        );
+        assert_eq!(ask_stage_ids(3, 3).unwrap(), vec![1, 2, 3]);
+        match ask_stage_ids(3, 4) {
+            Err(DataFusionError::ResourcesExhausted(reason)) => {
+                assert_eq!(reason, "plan_stage_limit_exceeded: stage=4 limit=3");
+            }
+            other => {
+                panic!("the stage past the limit is not refused with the typed reason: {other:?}")
+            }
+        }
+    }
+
     async fn annotate_test_plan(test_plan_builder: TestPlanBuilder, query: &str) -> String {
         let test_plan = test_plan_builder.build().await;
         let plan = test_plan.physical_plan(query).await;

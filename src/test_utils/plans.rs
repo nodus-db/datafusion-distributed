@@ -142,7 +142,6 @@ pub(crate) struct TestPlanBuilder {
     distributed_partial_reduce: Option<bool>,
     distributed_children_isolator_unions: Option<bool>,
     distributed_max_tasks_per_stage: Option<usize>,
-    distributed_max_stages_per_statement: Option<usize>,
     prefer_hash_join: Option<bool>,
     hash_join_single_partition_threshold: Option<usize>,
     hash_join_single_partition_threshold_rows: Option<usize>,
@@ -163,7 +162,6 @@ impl TestPlanBuilder {
             distributed_partial_reduce: None,
             distributed_children_isolator_unions: None,
             distributed_max_tasks_per_stage: None,
-            distributed_max_stages_per_statement: None,
             prefer_hash_join: None,
             hash_join_single_partition_threshold: None,
             hash_join_single_partition_threshold_rows: None,
@@ -243,11 +241,6 @@ impl TestPlanBuilder {
         self
     }
 
-    pub fn distributed_max_stages_per_statement(mut self, n: usize) -> Self {
-        self.distributed_max_stages_per_statement = Some(n);
-        self
-    }
-
     fn build_config(&self) -> SessionConfig {
         let mut d_cfg = DistributedConfig {
             broadcast_joins: self.broadcast_joins,
@@ -268,9 +261,6 @@ impl TestPlanBuilder {
         }
         if let Some(n) = self.distributed_max_tasks_per_stage {
             d_cfg.max_tasks_per_stage = n
-        }
-        if let Some(n) = self.distributed_max_stages_per_statement {
-            d_cfg.max_stages_per_statement = n
         }
 
         let mut config = SessionConfig::new();
@@ -339,19 +329,6 @@ impl TestPlanBuilder {
         self.build().await.physical_plan(query).await
     }
 
-    /// The physical plan of a query, or the error that planning it ends with.
-    pub async fn try_physical_plan(
-        &self,
-        query: &str,
-    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        let plan = self.build().await;
-        plan.get_ctx()
-            .sql(query)
-            .await?
-            .create_physical_plan()
-            .await
-    }
-
     /// get the physical plan of a query as a string
     pub async fn physical_plan_as_string(&self, query: &str) -> String {
         let plan = self.physical_plan(query).await;
@@ -379,7 +356,6 @@ impl Default for TestPlanBuilder {
             distributed_partial_reduce: None,
             distributed_children_isolator_unions: None,
             distributed_max_tasks_per_stage: None,
-            distributed_max_stages_per_statement: None,
             prefer_hash_join: None,
             hash_join_single_partition_threshold: None,
             hash_join_single_partition_threshold_rows: None,

@@ -514,35 +514,6 @@ mod tests {
         ");
     }
 
-    /// MF-F3 stage limit: a plan with a stage above `max_stages_per_statement` is refused at
-    /// planning with the typed reason, and one within it, or any plan when the limit is 0, is not.
-    /// The query below plans into exactly 2 stages (see the next test's snapshot).
-    #[tokio::test]
-    async fn the_stage_limit_refuses_a_plan_with_more_stages_than_it_allows() {
-        let query = r#"
-        SELECT "RainToday", count(*) FROM weather GROUP BY "RainToday" LIMIT 10
-        "#;
-        for (limit, stages_ok) in [(0, true), (2, true), (3, true), (1, false)] {
-            let planned = TestPlanBuilder::default()
-                .distributed_max_stages_per_statement(limit)
-                .try_physical_plan(query)
-                .await;
-            match (planned, stages_ok) {
-                (Ok(_), true) => {}
-                (Err(e), false) => assert!(
-                    matches!(
-                        e.find_root(),
-                        datafusion::common::DataFusionError::ResourcesExhausted(reason)
-                            if reason == "plan_stage_limit_exceeded: stage=2 limit=1"
-                    ),
-                    "the refusal is not the typed stage limit: {e}"
-                ),
-                (Ok(_), false) => panic!("a plan of 2 stages was planned at limit {limit}"),
-                (Err(e), true) => panic!("a plan of 2 stages was refused at limit {limit}: {e}"),
-            }
-        }
-    }
-
     #[tokio::test]
     async fn test_limit_fetch_pushes_into_network_coalesce_input_stage() {
         let query = r#"
