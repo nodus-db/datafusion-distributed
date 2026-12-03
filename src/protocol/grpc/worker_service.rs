@@ -15,8 +15,10 @@ use arrow_flight::FlightData;
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoder, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
 use arrow_select::dictionary::garbage_collect_any_dictionary;
+use arrow_select::take::take;
 use async_trait::async_trait;
-use datafusion::arrow::array::{Array, AsArray, RecordBatch, RecordBatchOptions};
+use datafusion::arrow::array::{Array, AsArray, RecordBatch, RecordBatchOptions, UInt64Array};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::ipc::writer::IpcWriteOptions;
 use datafusion::common::DataFusionError;
@@ -407,10 +409,11 @@ fn build_flight_data_stream(
 
 /// [DistributedConfig::max_message_bytes]: `batch` split by rows into slices of at most `max`
 /// bytes of data each (`ArrayData::get_slice_memory_size`, the bytes the slice itself covers),
-/// halving until every slice fits. Each half is garbage collected before it is measured: a slice
-/// of a view or dictionary array keeps all of its source's buffers (they would be encoded whole,
-/// and `get_slice_memory_size` counts them whole), so only a compacted slice shrinks with its
-/// rows. A single row above `max` cannot be split: the stream fails with `ResourcesExhausted`
+/// halving until every slice fits. Each half is compacted before it is measured: a slice
+/// of a view or dictionary array keeps all of its source's buffers, and a slice of a list keeps
+/// all of its source's values (they would be encoded whole, and `get_slice_memory_size` counts
+/// them whole), so only a compacted slice shrinks with its rows (`compact_slice`).
+/// A single row above `max` cannot be split: the stream fails with `ResourcesExhausted`
 /// instead of sending a message its consumer did not plan for. `0` sends the batch as it is.
 fn split_to_message_bytes(
     batch: RecordBatch,
@@ -435,11 +438,58 @@ fn split_to_message_bytes(
         } else {
             // The second half is pushed first so the first half is sent first: row order holds.
             let half = rows / 2;
-            pending.push(garbage_collect_arrays(batch.slice(half, rows - half))?);
-            pending.push(garbage_collect_arrays(batch.slice(0, half))?);
+            pending.push(compact_slice(batch.slice(half, rows - half))?);
+            pending.push(compact_slice(batch.slice(0, half))?);
         }
     }
     Ok(out)
+}
+
+/// Whether a slice of an array of this type still counts the values of its source: a list's
+/// child is never sliced with it (a struct slices its fields, so one that holds a list does
+/// too).
+fn holds_list(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_)
+        | DataType::Map(..) => true,
+        DataType::FixedSizeList(field, _) => holds_list(field.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| holds_list(field.data_type())),
+        _ => false,
+    }
+}
+
+/// [`garbage_collect_arrays`] plus, for a column that holds a list, a `take` of every row into
+/// fresh arrays: the copy owns only the values its rows cover.
+fn compact_slice(batch: RecordBatch) -> datafusion::common::Result<RecordBatch, DataFusionError> {
+    let batch = garbage_collect_arrays(batch)?;
+    if !batch
+        .schema()
+        .fields()
+        .iter()
+        .any(|field| holds_list(field.data_type()))
+    {
+        return Ok(batch);
+    }
+    let (schema, arrays, row_count) = batch.into_parts();
+    let rows = UInt64Array::from_iter_values(0..row_count as u64);
+    let arrays = arrays
+        .into_iter()
+        .map(|array| {
+            if holds_list(array.data_type()) {
+                take(array.as_ref(), &rows, None)
+            } else {
+                Ok(array)
+            }
+        })
+        .collect::<datafusion::common::Result<Vec<_>, _>>()?;
+    Ok(RecordBatch::try_new_with_options(
+        schema,
+        arrays,
+        &RecordBatchOptions::new().with_row_count(Some(row_count)),
+    )?)
 }
 
 /// Garbage collects values sub-arrays.
