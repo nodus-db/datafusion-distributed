@@ -18,7 +18,11 @@ mod tests {
     const ROWS: usize = 2000;
     const PAYLOAD_BYTES: usize = 4096;
     const QUERY: &str = "SELECT id, max(payload) AS p FROM wide GROUP BY id";
-    const SCAN: &str = "SELECT id, payload FROM wide";
+    // A bare scan of one file is a plan with no parent operator: dfd leaves it undistributed (the
+    // RED run of 5780cefc8 printed `DataSourceExec` alone). The filter gives the scan stage a
+    // parent, so the plan gets a network boundary (as `test_clickbench_19`), and it adds no
+    // consumer of the worker's memory pool (a filter reserves nothing). It keeps every row.
+    const SCAN: &str = "SELECT id, payload FROM wide WHERE id >= 0";
 
     /// Batches of ~4 MB cross the shuffle and the final coalesce under a 64 KiB message bound:
     /// they are split into slices that fit, and every row arrives.
