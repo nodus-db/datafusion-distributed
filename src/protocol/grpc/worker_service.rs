@@ -551,7 +551,7 @@ fn compact_slice(batch: RecordBatch) -> datafusion::common::Result<RecordBatch, 
             let mut data = array.to_data();
             if shares_values(data.data_type()) {
                 let mut copy = MutableArrayData::new(vec![&data], false, data.len());
-                copy.extend(0, 0, data.len());
+                copy.try_extend(0, 0, data.len())?;
                 data = copy.freeze();
             }
             Ok(make_array(collect_garbage(data)?))

@@ -11,7 +11,9 @@ mod tests {
     use datafusion::prelude::SessionContext;
     use datafusion_distributed::test_utils::localhost::start_localhost_context;
     use datafusion_distributed::test_utils::session_context::register_temp_parquet_table;
-    use datafusion_distributed::{DefaultSessionBuilder, WorkerQueryContext, WorkerSessionBuilder};
+    use datafusion_distributed::{
+        DefaultSessionBuilder, WorkerQueryContext, WorkerSessionBuilder, display_plan_ascii,
+    };
 
     const ROWS: usize = 2000;
     const PAYLOAD_BYTES: usize = 4096;
@@ -121,6 +123,13 @@ mod tests {
 
     async fn run(ctx: &SessionContext, sql: &str) -> Result<Vec<RecordBatch>> {
         let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        // A plan with no network boundary never crosses an exchange: the cells would pass (or
+        // fail) without testing the message bound at all.
+        let text = display_plan_ascii(plan.as_ref(), false);
+        assert!(
+            text.contains("Network"),
+            "no network boundary in the plan:\n{text}"
+        );
         collect(plan, ctx.task_ctx()).await
     }
 }
