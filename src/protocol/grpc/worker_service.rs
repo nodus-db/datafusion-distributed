@@ -533,7 +533,8 @@ fn shares_values(data_type: &DataType) -> bool {
 /// A batch whose columns own only what their rows reference: a column that shares values with
 /// its source is copied (`MutableArrayData` extends exactly the referenced child ranges, for
 /// every nested type), then [`collect_garbage`] shrinks dictionaries and view buffers at any
-/// depth.
+/// depth. A batch that is halved again and again is compacted again at each level: O(n log n)
+/// bytes copied for one wide batch, one slice at a time.
 fn compact_slice(batch: RecordBatch) -> datafusion::common::Result<RecordBatch, DataFusionError> {
     let (schema, arrays, row_count) = batch.into_parts();
     let arrays = arrays
@@ -556,31 +557,32 @@ fn compact_slice(batch: RecordBatch) -> datafusion::common::Result<RecordBatch, 
 }
 
 /// `data` with the unreferenced values of every dictionary and the unreferenced buffers of
-/// every view array in it dropped, however deep: a list, struct or map of such a column keeps
-/// them as long as one of its rows does not. Lengths are unchanged, so the parents are
-/// rebuilt around the compacted children as they are.
+/// every view array in it dropped, however deep (a dictionary's own values included): a list,
+/// struct or map of such a column keeps them as long as one of its rows does not. Lengths are
+/// unchanged, so the parents are rebuilt around the compacted children as they are.
 fn collect_garbage(data: ArrayData) -> datafusion::common::Result<ArrayData, DataFusionError> {
-    match data.data_type().clone() {
+    let data = match data.data_type().clone() {
         DataType::Dictionary(..) => {
             let array = make_array(data);
             let Some(dictionary) = array.as_any_dictionary_opt() else {
                 return Ok(array.to_data());
             };
-            Ok(garbage_collect_any_dictionary(dictionary)?.to_data())
+            garbage_collect_any_dictionary(dictionary)?.to_data()
         }
-        DataType::Utf8View => Ok(make_array(data).as_string_view().gc().to_data()),
-        DataType::BinaryView => Ok(make_array(data).as_binary_view().gc().to_data()),
-        _ if data.child_data().is_empty() => Ok(data),
-        _ => {
-            let children = data
-                .child_data()
-                .iter()
-                .cloned()
-                .map(collect_garbage)
-                .collect::<datafusion::common::Result<Vec<_>, DataFusionError>>()?;
-            Ok(data.into_builder().child_data(children).build()?)
-        }
+        DataType::Utf8View => return Ok(make_array(data).as_string_view().gc().to_data()),
+        DataType::BinaryView => return Ok(make_array(data).as_binary_view().gc().to_data()),
+        _ => data,
+    };
+    if data.child_data().is_empty() {
+        return Ok(data);
     }
+    let children = data
+        .child_data()
+        .iter()
+        .cloned()
+        .map(collect_garbage)
+        .collect::<datafusion::common::Result<Vec<_>, DataFusionError>>()?;
+    Ok(data.into_builder().child_data(children).build()?)
 }
 
 /// Garbage collects values sub-arrays.
@@ -625,10 +627,10 @@ mod tests {
     use arrow_flight::FlightData;
     use arrow_flight::error::FlightError;
     use datafusion::arrow::array::{
-        Array, ArrayData, ArrayRef, BinaryArray, BinaryViewArray, Int32Array, Int64Array,
-        Int64Builder, LargeStringArray, ListArray, ListBuilder, MapBuilder, RunArray, StringArray,
-        StringBuilder, StringDictionaryBuilder, StringViewArray, StringViewBuilder, StructArray,
-        UnionArray,
+        Array, ArrayData, ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray, Int32Array,
+        Int64Array, Int64Builder, LargeStringArray, ListArray, ListBuilder, MapBuilder, RunArray,
+        StringArray, StringBuilder, StringDictionaryBuilder, StringViewArray, StringViewBuilder,
+        StructArray, UnionArray,
     };
     use datafusion::arrow::buffer::ScalarBuffer;
     use datafusion::arrow::compute::concat_batches;
@@ -866,6 +868,17 @@ mod tests {
         batch_of("mv", Arc::new(builder.finish()))
     }
 
+    /// A dictionary whose values are `Utf8View`s of their own, each distinct: the view buffers
+    /// hang off the dictionary's values.
+    fn dictionary_of_view(rows: usize, payload: usize) -> RecordBatch {
+        let keys = Int32Array::from_iter_values(0..rows as i32);
+        let values = StringViewArray::from_iter_values(
+            (0..rows).map(|row| format!("{row}:{}", "d".repeat(payload))),
+        );
+        let array = DictionaryArray::<Int32Type>::try_new(keys, Arc::new(values)).unwrap();
+        batch_of("dv", Arc::new(array))
+    }
+
     /// One batch per column kind the bound has to hold for, each several times over the bound
     /// at [`MAX`]: fixed width, variable length (`Utf8`, `LargeUtf8`, `Binary` and both view
     /// types), validity bitmaps, offsets without values, dictionaries, `List`, `List` of
@@ -906,6 +919,14 @@ mod tests {
     }
 
     const MAX: usize = 64 * 1024;
+
+    /// The codecs the encoder can be given: none, zstd, and LZ4 frame (`DistributedConfig`'s
+    /// default, `distributed_config.rs:38`, and so what production sends).
+    const CODECS: [Option<CompressionType>; 3] = [
+        None,
+        Some(CompressionType::ZSTD),
+        Some(CompressionType::LZ4_FRAME),
+    ];
 
     fn bytes(batch: &RecordBatch) -> usize {
         batch
@@ -1017,7 +1038,7 @@ mod tests {
     /// and zstd-compressed.
     #[tokio::test]
     async fn every_column_kind_splits_under_the_bound_and_encodes_within_the_derived_framing() {
-        for compression in [None, Some(CompressionType::ZSTD)] {
+        for compression in CODECS {
             for (name, batch) in cases() {
                 let parts = split_to_message_bytes(batch.clone(), MAX)
                     .unwrap_or_else(|err| panic!("{name}: a batch that fits was refused: {err}"));
@@ -1055,17 +1076,43 @@ mod tests {
 
     /// (f) A row that fits is never refused, however its batch got there: a one-row slice of a
     /// big batch still keeps its source's buffers, values or dictionary, and must be measured
-    /// by its own bytes. (Hard rule: a `ResourcesExhausted` for a row that fits is a defect.)
-    #[test]
-    fn a_one_row_slice_of_a_big_batch_is_not_refused_in_any_column_kind() {
-        for (name, batch) in cases() {
-            let row = batch.slice(5, 1);
-            let parts = split_to_message_bytes(row.clone(), MAX).unwrap_or_else(|err| {
-                panic!("{name}: a row of its own {} bytes: {err}", bytes(&row))
-            });
-            assert_eq!(parts.len(), 1, "{name}");
-            assert_eq!(parts[0], row, "{name}");
+    /// by its own bytes, and what the real encoder writes for it is within the derived framing,
+    /// in every codec. (Hard rule: a `ResourcesExhausted` for a row that fits is a defect.)
+    #[tokio::test]
+    async fn a_one_row_slice_of_a_big_batch_is_not_refused_in_any_column_kind() {
+        for compression in CODECS {
+            for (name, batch) in cases() {
+                let row = batch.slice(5, 1);
+                let parts = split_to_message_bytes(row.clone(), MAX).unwrap_or_else(|err| {
+                    panic!("{name}: a row of its own {} bytes: {err}", bytes(&row))
+                });
+                assert_eq!(parts.len(), 1, "{name}");
+                assert_eq!(parts[0], row, "{name}");
+                let wire = wire_bytes_per_slice(&encode(&row, compression, MAX).await);
+                assert_eq!(wire.len(), 1, "{name}: one record batch");
+                let limit = bytes(&parts[0]) + ipc_framing(&parts[0]);
+                assert!(
+                    wire[0] <= limit,
+                    "{name} {compression:?}: {} bytes on the wire, limit {limit}",
+                    wire[0]
+                );
+            }
         }
+    }
+
+    /// (f) The same through a dictionary's values: a row of a `Dictionary` of views is measured
+    /// by its own view bytes, and the batch splits under the bound.
+    #[test]
+    fn a_dictionary_of_views_is_compacted_through_its_values() {
+        let batch = dictionary_of_view(300, 1024);
+        let row = batch.slice(5, 1);
+        let parts = split_to_message_bytes(row.clone(), MAX)
+            .unwrap_or_else(|err| panic!("a row of its own {} bytes: {err}", bytes(&row)));
+        assert_eq!(parts, vec![row]);
+        let parts = split_to_message_bytes(batch.clone(), MAX).unwrap();
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|part| bytes(part) <= MAX));
+        assert_eq!(concat_batches(&batch.schema(), &parts).unwrap(), batch);
     }
 
     /// (f) A single row above the bound is `ResourcesExhausted`, in plain and nested columns:
@@ -1077,6 +1124,13 @@ mod tests {
             ("utf8_view", wide_view(4, 4096)),
             ("list", list_batch(4, 1000)),
             ("struct_of_list", struct_of_list_batch(4, 1000)),
+            ("list_of_view", list_of_view(4, 1000)),
+            ("list_of_dictionary", list_of_dictionary(4, 100)),
+            (
+                "struct_of_view",
+                struct_of(wide_view(4, 4096).column(1).clone()),
+            ),
+            ("map_of_view", map_of_view(4, 100)),
         ];
         for (name, batch) in rows {
             let err = split_to_message_bytes(batch, 1024).unwrap_err();
