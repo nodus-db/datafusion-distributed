@@ -1,8 +1,10 @@
+use crate::MaybeEncoded;
 use crate::common::TreeNodeExt;
 use crate::events::{WorkerPlanRewriteEvent, WorkerPlanRewriteHandlers};
 use crate::execution_plans::SamplerExec;
 use crate::protocol::LocalWorkerContext;
 use crate::work_unit_feed::{RemoteWorkUnitFeedRegistry, set_work_unit_received_time};
+use crate::worker::task_budget::Removal;
 use crate::worker::task_data::TaskDataMetrics;
 use crate::worker::worker_service::{TaskEntryGuard, remove_task_entry};
 use crate::{
@@ -31,6 +33,13 @@ impl Worker {
         stream: BoxStream<'static, Result<CoordinatorToWorkerMsg>>,
     ) -> Result<BoxStream<'static, Result<WorkerToCoordinatorMsg>>> {
         let key = request.task_key;
+        let owner = self.task_owner(&headers);
+        // What the plan costs the worker's ledgers: its encoded length (a plan passed in-process,
+        // never encoded, costs nothing).
+        let plan_bytes = match &request.plan {
+            MaybeEncoded::Encoded(encoded) => encoded.len(),
+            MaybeEncoded::Decoded(_) => 0,
+        };
 
         // The coordinator can go away while the plan is being set (its query failed or was
         // cancelled); the guard then removes the entry it never wrote.
@@ -47,6 +56,14 @@ impl Worker {
         let mut added_by_rewrite = None;
 
         let task_data = || async {
+            // Charged first: a plan the limits or the memory pool refuse is never decoded. The
+            // reservation lives in the task's data, so the pool shows what the task still holds.
+            let reservation = self.task_entry_budget.adopt(
+                &entry.entry,
+                owner.as_ref(),
+                plan_bytes,
+                &self.runtime.memory_pool,
+            )?;
             let mut cfg = SessionConfig::default()
                 .with_extension(Arc::new(remote_work_unit_feed_registry.receivers))
                 .with_extension(Arc::new(DistributedTaskContext {
@@ -106,6 +123,7 @@ impl Worker {
                     false => Arc::new(std::sync::Mutex::new(None)),
                 },
                 task_data_metrics: Arc::new(TaskDataMetrics::new(request.query_start_time_ns)),
+                reservation,
             })
         };
 
@@ -116,12 +134,27 @@ impl Worker {
             .write(task_data_result.clone())
             .map_err(|e| exec_datafusion_err!("{e}"))?;
 
-        let task_data = task_data_result.map_err(DataFusionError::Shared)?;
+        // A plan that failed to be set leaves no task behind: its entry is removed (the readers
+        // that already hold it see the error) instead of waiting for the idle timeout.
+        let task_data = match task_data_result {
+            Ok(task_data) => task_data,
+            Err(error) => {
+                remove_task_entry(
+                    &self.task_data_entries,
+                    &self.task_entry_budget,
+                    &key,
+                    Removal::SetFailed,
+                )
+                .await;
+                return Err(DataFusionError::Shared(error));
+            }
+        };
 
         // Continue reading remaining messages (work unit feed data) in the background.
         let mut work_unit_senders = Some(remote_work_unit_feed_registry.senders);
         let task_data_entries = Arc::clone(&self.task_data_entries);
         let task_entry_budget = Arc::clone(&self.task_entry_budget);
+        let task_entry_deadline = self.task_entry_deadline;
 
         // This tokio task takes ownership of the `oneshot::Sender<pb::TaskMetrics>` that keeps
         // alive the worker->coordinator stream. as soon as this task ends, the runtime metrics
@@ -137,38 +170,52 @@ impl Worker {
         #[allow(clippy::disallowed_methods)]
         tokio::spawn(async move {
             let mut stream = stream.map_ok(set_work_unit_received_time);
-            while let Some(Ok(msg)) = stream.next().await {
-                match msg {
-                    CoordinatorToWorkerMsg::WorkUnitBatch(work_unit_batch) => {
-                        let Some(work_unit_senders) = work_unit_senders.as_mut() else {
-                            continue;
-                        };
-                        for wu in work_unit_batch.batch {
-                            let id = wu.id;
-                            let partition = wu.partition;
-                            let Some(tx) = work_unit_senders.get(&(wu.id, partition)) else {
+            let drain = async {
+                while let Some(Ok(msg)) = stream.next().await {
+                    match msg {
+                        CoordinatorToWorkerMsg::WorkUnitBatch(work_unit_batch) => {
+                            let Some(work_unit_senders) = work_unit_senders.as_mut() else {
                                 continue;
                             };
-                            if tx.send(Ok(wu)).is_err() {
-                                // Channel closed, this sender needs to be dropped, as none will ever
-                                // be listening on the other side.
-                                work_unit_senders.remove(&(id, partition));
-                                continue;
+                            for wu in work_unit_batch.batch {
+                                let id = wu.id;
+                                let partition = wu.partition;
+                                let Some(tx) = work_unit_senders.get(&(wu.id, partition)) else {
+                                    continue;
+                                };
+                                if tx.send(Ok(wu)).is_err() {
+                                    // Channel closed, this sender needs to be dropped, as none will ever
+                                    // be listening on the other side.
+                                    work_unit_senders.remove(&(id, partition));
+                                    continue;
+                                }
                             }
                         }
-                    }
-                    CoordinatorToWorkerMsg::WorkUnitEos => {
-                        // No further work unit message will be received here, so drop all the
-                        // sender sides so that receiver sides see an EOS upon draining the
-                        // remaining messages.
-                        //
-                        // The [WorkUnitEos] message just applies work units, and it's not a global
-                        // EOS signal for the coordinator->worker stream, as there might be more
-                        // messages of different nature in that stream.
-                        let _ = work_unit_senders.take();
+                        CoordinatorToWorkerMsg::WorkUnitEos => {
+                            // No further work unit message will be received here, so drop all the
+                            // sender sides so that receiver sides see an EOS upon draining the
+                            // remaining messages.
+                            //
+                            // The [WorkUnitEos] message just applies work units, and it's not a global
+                            // EOS signal for the coordinator->worker stream, as there might be more
+                            // messages of different nature in that stream.
+                            let _ = work_unit_senders.take();
+                        }
                     }
                 }
-            }
+            };
+            // The stream ends when the coordinator ends it, fails or goes away; the deadline, when
+            // the worker has one, ends the task of a coordinator that stays connected and silent.
+            let cause = match task_entry_deadline {
+                Some(deadline) => match tokio::time::timeout(deadline, drain).await {
+                    Ok(()) => Removal::Ended,
+                    Err(_) => Removal::Deadline,
+                },
+                None => {
+                    drain.await;
+                    Removal::Ended
+                }
+            };
 
             let metrics_tx = task_data.metrics_tx.lock().unwrap().take();
             if let Some(Ok(plan)) = task_data.final_plan.get() {
@@ -188,7 +235,7 @@ impl Worker {
                     );
                 }
             }
-            remove_task_entry(&task_data_entries, &task_entry_budget, &key).await;
+            remove_task_entry(&task_data_entries, &task_entry_budget, &key, cause).await;
             // Moka keeps an invalidated value referenced from its pending write log until the next
             // housekeeping pass, which only another cache operation triggers. Without draining it,
             // the last task of a query keeps its plan, session (memory pool) and open streams to

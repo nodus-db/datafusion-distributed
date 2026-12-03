@@ -1,15 +1,15 @@
 use crate::protocol::LocalWorkerContext;
+use crate::worker::task_budget::{Removal, TaskEntryBudget, TaskEntryStats, TaskLimits};
 use crate::worker::{SingleWriteMultiRead, WorkerSessionBuilder};
 use crate::{DefaultSessionBuilder, TaskData, TaskKey};
 use datafusion::common::DataFusionError;
 use datafusion::execution::runtime_env::RuntimeEnv;
+use http::{HeaderMap, HeaderName};
 use moka::future::Cache;
-use moka::notification::RemovalCause;
 use moka::ops::compute::{CompResult, Op};
 use std::borrow::Cow;
 use std::future::ready;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::runtime::Handle;
 use url::Url;
@@ -18,84 +18,6 @@ const TASK_CACHE_TTI: Duration = Duration::from_mins(10);
 
 pub(crate) type ResultTaskData = Result<TaskData, Arc<DataFusionError>>;
 pub(crate) type TaskDataEntries = Cache<TaskKey, Arc<SingleWriteMultiRead<ResultTaskData>>>;
-
-/// The reason a request for a task is refused when the worker holds its cap of task entries: the
-/// message of the `ResourcesExhausted` error starts with it, then `: cap=<n> held=<n>`. A stable
-/// token for callers to match on.
-pub const WORKER_TASK_ENTRIES_EXHAUSTED: &str = "worker_task_entries_exhausted";
-
-/// The number of task entries a worker's cache holds, and the most it may hold. A request for a
-/// key the cache does not hold is refused once the count is at the cap; a key it holds is never
-/// refused and no entry is evicted to make room, so a plan that is set is never lost to the cap.
-///
-/// The count is kept here, not read from the cache (whose `entry_count` lags its writes): it goes
-/// up in the same compute operation that puts an entry, and down once per entry, where the entry
-/// is removed (a flag on the entry makes the first of the removing paths the only one that
-/// uncounts). It is exact for the entries put and not removed. An entry that the idle timeout
-/// expired is counted until the cache's next maintenance pass delivers its removal; until then
-/// the count is above the cache's, so the refusal errs toward the cap, never past it. A cap of 0
-/// is no cap.
-pub(crate) struct TaskEntryBudget {
-    cap: Option<usize>,
-    held: AtomicUsize,
-}
-
-impl TaskEntryBudget {
-    pub(crate) fn new(cap: Option<usize>) -> Self {
-        Self {
-            cap,
-            held: AtomicUsize::new(0),
-        }
-    }
-
-    /// Counts one more entry, unless that would pass the cap.
-    fn try_acquire(&self) -> bool {
-        self.held
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| match self.cap {
-                Some(cap) if held >= cap => None,
-                _ => Some(held + 1),
-            })
-            .is_ok()
-    }
-
-    /// Uncounts one entry that left the cache.
-    fn release(&self) {
-        let _ = self
-            .held
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                held.checked_sub(1)
-            });
-    }
-
-    /// Uncounts `entry` unless something already has: its flag says whether the budget counts it.
-    fn uncount(&self, entry: &SingleWriteMultiRead<ResultTaskData>) {
-        if entry.take_counted() {
-            self.release();
-        }
-    }
-
-    /// The cache's eviction listener: an entry that the idle timeout expired leaves the count. The
-    /// other removals (a guard's, the coordinator stream's) uncount where they remove.
-    fn uncount_on_expiry(&self, entry: &SingleWriteMultiRead<ResultTaskData>, cause: RemovalCause) {
-        if cause == RemovalCause::Expired {
-            self.uncount(entry);
-        }
-    }
-
-    pub(crate) fn held(&self) -> usize {
-        self.held.load(Ordering::Acquire)
-    }
-
-    /// The refusal: `ResourcesExhausted` (DEC-661: a bounded queue that is full), whose message
-    /// starts with the stable reason `worker_task_entries_exhausted`.
-    fn refusal(&self) -> DataFusionError {
-        DataFusionError::ResourcesExhausted(format!(
-            "{WORKER_TASK_ENTRIES_EXHAUSTED}: cap={} held={}",
-            self.cap.unwrap_or(usize::MAX),
-            self.held()
-        ))
-    }
-}
 
 /// A cache for task entries whose idle expiry uncounts the entry from `budget`.
 pub(crate) fn new_task_data_entries(
@@ -109,14 +31,15 @@ pub(crate) fn new_task_data_entries(
         .build()
 }
 
-/// Removes the entry of `key` once its coordinator's stream ended, and uncounts it.
+/// Removes the entry of `key` and gives its charge back, counted as `cause`.
 pub(crate) async fn remove_task_entry(
     entries: &TaskDataEntries,
     budget: &TaskEntryBudget,
     key: &TaskKey,
+    cause: Removal,
 ) {
     if let Some(entry) = entries.remove(key).await {
-        budget.uncount(&entry);
+        budget.uncount(&entry, cause);
     }
 }
 
@@ -140,12 +63,14 @@ pub(crate) struct TaskEntryGuard {
 
 impl TaskEntryGuard {
     /// Takes the entry of `key`, putting a new one if the cache holds none. Refused with
-    /// `ResourcesExhausted` when the key is not held and the worker is at its entry cap.
+    /// `ResourcesExhausted` when the key is not held and the worker's or the query's entry limit
+    /// is reached.
     pub(crate) async fn get(
         entries: &Arc<TaskDataEntries>,
         budget: &Arc<TaskEntryBudget>,
         key: TaskKey,
     ) -> Result<Self, DataFusionError> {
+        let mut refusal = None;
         let Some(entry) = entries
             .entry(key)
             .and_compute_with(|current| {
@@ -154,19 +79,26 @@ impl TaskEntryGuard {
                         current.value().hold();
                         Op::Nop
                     }
-                    None if budget.try_acquire() => {
-                        let entry = Arc::<SingleWriteMultiRead<_>>::default();
-                        entry.mark_counted();
-                        entry.hold();
-                        Op::Put(entry)
-                    }
-                    None => Op::Nop,
+                    None => match budget.acquire(key.query_id) {
+                        Ok(charge) => {
+                            let entry = Arc::<SingleWriteMultiRead<_>>::default();
+                            entry.set_charge(charge);
+                            entry.hold();
+                            Op::Put(entry)
+                        }
+                        Err(error) => {
+                            refusal = Some(error);
+                            Op::Nop
+                        }
+                    },
                 })
             })
             .await
             .into_entry()
         else {
-            return Err(budget.refusal());
+            return Err(refusal.unwrap_or_else(|| {
+                DataFusionError::Internal("a task entry was neither found nor put".to_string())
+            }));
         };
         Ok(Self {
             entries: Arc::clone(entries),
@@ -203,7 +135,7 @@ impl Drop for TaskEntryGuard {
                 })
                 .await;
             if matches!(removed, CompResult::Removed(_)) {
-                budget.uncount(&entry);
+                budget.uncount(&entry, Removal::Orphan);
             }
         });
     }
@@ -217,6 +149,9 @@ pub struct Worker {
     /// while allowing concurrent access to task results across multiple partition requests.
     pub(crate) task_data_entries: Arc<TaskDataEntries>,
     pub(crate) task_entry_budget: Arc<TaskEntryBudget>,
+    task_limits: TaskLimits,
+    task_owner_header: Option<HeaderName>,
+    pub(super) task_entry_deadline: Option<Duration>,
     pub(super) session_builder: Arc<dyn WorkerSessionBuilder + Send + Sync>,
     pub(crate) max_message_size: Option<usize>,
     pub(super) version: Cow<'static, str>,
@@ -224,11 +159,15 @@ pub struct Worker {
 
 impl Default for Worker {
     fn default() -> Self {
-        let budget = Arc::new(TaskEntryBudget::new(None));
+        let task_limits = TaskLimits::default();
+        let budget = Arc::new(TaskEntryBudget::new(task_limits));
         Self {
             runtime: Arc::new(RuntimeEnv::default()),
             task_data_entries: Arc::new(new_task_data_entries(&budget, TASK_CACHE_TTI)),
             task_entry_budget: budget,
+            task_limits,
+            task_owner_header: None,
+            task_entry_deadline: None,
             session_builder: Arc::new(DefaultSessionBuilder),
             max_message_size: Some(usize::MAX),
             version: Cow::Borrowed(""),
@@ -270,21 +209,90 @@ impl Worker {
         self
     }
 
+    /// Replaces the entry cache and its ledgers by ones with the limits `set` changes. The limits
+    /// are those of a new worker: call the `with_max_task_*` methods before the worker serves.
+    fn with_task_limits(mut self, set: impl FnOnce(&mut TaskLimits)) -> Self {
+        set(&mut self.task_limits);
+        let budget = Arc::new(TaskEntryBudget::new(self.task_limits));
+        self.task_data_entries = Arc::new(new_task_data_entries(&budget, TASK_CACHE_TTI));
+        self.task_entry_budget = budget;
+        self
+    }
+
     /// Caps the task entries this worker holds. Once it holds `max_task_entries`, a request for a
     /// task it does not hold is refused with `ResourcesExhausted` whose message starts with
-    /// [`WORKER_TASK_ENTRIES_EXHAUSTED`]; a task it holds is still served, and no entry is
+    /// [`crate::WORKER_TASK_ENTRIES_EXHAUSTED`]; a task it holds is still served, and no entry is
     /// evicted to make room. Use it with the planner's `max_stages_per_statement`: the cap a
     /// deployment needs is `coordinators * concurrent statements * max_stages_per_statement`
     /// (a worker runs at most one task of a stage per request).
     ///
     /// 0 is no cap, as it is the default. Call it on a new worker: it replaces the entry cache.
-    pub fn with_max_task_entries(mut self, max_task_entries: usize) -> Self {
-        let budget = Arc::new(TaskEntryBudget::new(
-            Some(max_task_entries).filter(|cap| *cap != 0),
-        ));
-        self.task_data_entries = Arc::new(new_task_data_entries(&budget, TASK_CACHE_TTI));
-        self.task_entry_budget = budget;
+    pub fn with_max_task_entries(self, max_task_entries: usize) -> Self {
+        self.with_task_limits(|limits| limits.worker.entries = TaskLimits::limit(max_task_entries))
+    }
+
+    /// Caps the bytes of plans this worker holds for its tasks: the length of each task's encoded
+    /// plan is charged when the plan arrives (a plan passed in-process, never encoded, is charged
+    /// nothing) and reserved in the worker's [`RuntimeEnv`] memory pool, and given back when the
+    /// last user of the task's data lets go. A plan that would pass the cap is refused with
+    /// `ResourcesExhausted` whose message starts with [`crate::WORKER_TASK_ENTRY_BYTES_EXHAUSTED`];
+    /// a pool that refuses the reservation gives [`crate::WORKER_MEMORY_POOL_EXHAUSTED`]. The length of the
+    /// encoded plan stands for the memory the task keeps; it does not measure it. 0 is no cap.
+    pub fn with_max_task_entry_bytes(self, max_bytes: usize) -> Self {
+        self.with_task_limits(|limits| limits.worker.bytes = TaskLimits::limit(max_bytes))
+    }
+
+    /// Like [`Self::with_max_task_entries`], for the tasks of one query. 0 is no cap.
+    pub fn with_max_task_entries_per_query(self, max_task_entries: usize) -> Self {
+        self.with_task_limits(|limits| limits.query.entries = TaskLimits::limit(max_task_entries))
+    }
+
+    /// Like [`Self::with_max_task_entry_bytes`], for the tasks of one query. 0 is no cap.
+    pub fn with_max_task_entry_bytes_per_query(self, max_bytes: usize) -> Self {
+        self.with_task_limits(|limits| limits.query.bytes = TaskLimits::limit(max_bytes))
+    }
+
+    /// Names the request header whose value is the owner (the tenant, in a deployment that has
+    /// them) of the tasks that arrive with it; `name` must be lower case. A request without the
+    /// header belongs to no owner and is bounded by the other scopes only.
+    pub fn with_task_owner_header(mut self, name: &'static str) -> Self {
+        self.task_owner_header = Some(HeaderName::from_static(name));
         self
+    }
+
+    /// Like [`Self::with_max_task_entries`], for the tasks of one owner (see
+    /// [`Self::with_task_owner_header`]); the owner of a task is known when its plan is set. 0 is
+    /// no cap.
+    pub fn with_max_task_entries_per_owner(self, max_task_entries: usize) -> Self {
+        self.with_task_limits(|limits| limits.owner.entries = TaskLimits::limit(max_task_entries))
+    }
+
+    /// Like [`Self::with_max_task_entry_bytes`], for the tasks of one owner. 0 is no cap.
+    pub fn with_max_task_entry_bytes_per_owner(self, max_bytes: usize) -> Self {
+        self.with_task_limits(|limits| limits.owner.bytes = TaskLimits::limit(max_bytes))
+    }
+
+    /// The longest a task's entry lives after its plan was set: when it passes, the worker stops
+    /// reading the coordinator's stream, removes the entry and drops its hold on the task's data,
+    /// whether or not the coordinator is still connected. Without it a coordinator that stays
+    /// connected and silent keeps the task for ever (the idle timeout only drops the cache's
+    /// reference). A task still running at the deadline loses its entry: set it past the longest
+    /// statement. [`Duration::ZERO`] is no deadline, as it is the default.
+    pub fn with_task_entry_deadline(mut self, deadline: Duration) -> Self {
+        self.task_entry_deadline = (!deadline.is_zero()).then_some(deadline);
+        self
+    }
+
+    /// The exact counters of this worker's task entries now.
+    pub fn task_entry_stats(&self) -> TaskEntryStats {
+        self.task_entry_budget.stats()
+    }
+
+    /// The owner of a task that arrives with `headers`, if the worker names an owner header and the
+    /// request carries a readable one.
+    pub(super) fn task_owner(&self, headers: &HeaderMap) -> Option<Arc<str>> {
+        let value = headers.get(self.task_owner_header.as_ref()?)?;
+        value.to_str().ok().map(Arc::from)
     }
 
     /// Sets a version string reported by the `GetWorkerInfo` gRPC endpoint.
@@ -322,6 +330,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::WORKER_TASK_ENTRIES_EXHAUSTED;
     use moka::Expiry;
     use std::time::Instant;
     use uuid::Uuid;
@@ -349,7 +358,9 @@ mod tests {
 
     /// A cache and its budget, as a worker holds them; `None` is the default worker's no cap.
     fn new_entries(cap: Option<usize>) -> (Arc<TaskDataEntries>, Arc<TaskEntryBudget>) {
-        let budget = Arc::new(TaskEntryBudget::new(cap));
+        let budget = Arc::new(TaskEntryBudget::new(TaskLimits::worker_entries(
+            cap.unwrap_or(0),
+        )));
         let entries = Arc::new(new_task_data_entries(&budget, TASK_CACHE_TTI));
         (entries, budget)
     }
@@ -469,7 +480,7 @@ mod tests {
                 Err(DataFusionError::ResourcesExhausted(reason)) => {
                     assert!(
                         reason.starts_with(&format!(
-                            "{WORKER_TASK_ENTRIES_EXHAUSTED}: cap=12 held=12"
+                            "{WORKER_TASK_ENTRIES_EXHAUSTED}: scope=worker kind=entries limit=12 held=12"
                         )),
                         "the refusal has no stable reason: {reason}"
                     );
@@ -566,9 +577,9 @@ mod tests {
         set_stalled(&third);
         assert_eq!(budget.held(), 2);
 
-        remove_task_entry(&entries, &budget, &set_key).await;
+        remove_task_entry(&entries, &budget, &set_key, Removal::Ended).await;
         assert_eq!(budget.held(), 1, "the stream end's removal is not counted");
-        remove_task_entry(&entries, &budget, &set_key).await;
+        remove_task_entry(&entries, &budget, &set_key, Removal::Ended).await;
         assert_eq!(
             budget.held(),
             1,
@@ -580,7 +591,7 @@ mod tests {
     /// so a worker whose stalled coordinators are gone admits new tasks again.
     #[tokio::test]
     async fn f3_an_entry_the_idle_timeout_expired_is_uncounted() {
-        let budget = Arc::new(TaskEntryBudget::new(Some(1)));
+        let budget = Arc::new(TaskEntryBudget::new(TaskLimits::worker_entries(1)));
         let short = new_key();
         let entries = entries_expiring_short_for(&budget, short);
         let guard = TaskEntryGuard::get(&entries, &budget, short).await.unwrap();
@@ -609,7 +620,7 @@ mod tests {
     /// entry's creation and the removal, so nothing evicts it first; the live entry stays counted.
     #[tokio::test]
     async fn f3_an_expired_entry_the_cache_has_not_evicted_is_uncounted_once_by_the_stream_end() {
-        let budget = Arc::new(TaskEntryBudget::new(Some(2)));
+        let budget = Arc::new(TaskEntryBudget::new(TaskLimits::worker_entries(2)));
         let (live_key, expired_key) = (new_key(), new_key());
         let entries = entries_expiring_short_for(&budget, expired_key);
         let live = TaskEntryGuard::get(&entries, &budget, live_key)
@@ -623,7 +634,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(budget.held(), 2, "nothing has removed an entry yet");
 
-        remove_task_entry(&entries, &budget, &expired_key).await;
+        remove_task_entry(&entries, &budget, &expired_key, Removal::Ended).await;
         entries.run_pending_tasks().await;
 
         assert_eq!(

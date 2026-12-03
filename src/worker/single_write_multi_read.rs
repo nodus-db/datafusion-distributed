@@ -1,5 +1,7 @@
+use crate::worker::task_budget::Charge;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -15,9 +17,8 @@ pub struct SingleWriteMultiRead<T: Clone> {
     rx: watch::Receiver<Option<T>>,
     /// Requests holding this, counted by `TaskEntryGuard`.
     holders: AtomicUsize,
-    /// Whether the worker's entry budget counts this entry; taken (swapped to false) by whoever
-    /// uncounts it, so an entry is uncounted once however many paths remove it.
-    counted: AtomicBool,
+    /// What the worker's entry ledgers charged for this entry; taken out by the first to remove it.
+    charge: Mutex<Option<Charge>>,
 }
 
 impl<T: Clone> Default for SingleWriteMultiRead<T> {
@@ -52,7 +53,7 @@ impl<T: Clone> SingleWriteMultiRead<T> {
             tx,
             rx,
             holders: AtomicUsize::new(0),
-            counted: AtomicBool::new(false),
+            charge: Mutex::new(None),
         }
     }
 
@@ -66,15 +67,19 @@ impl<T: Clone> SingleWriteMultiRead<T> {
         self.holders.fetch_sub(1, Ordering::Relaxed) - 1
     }
 
-    /// Marks this entry as counted by the worker's entry budget.
-    pub(crate) fn mark_counted(&self) {
-        self.counted.store(true, Ordering::Release);
+    /// Records what the worker's entry ledgers charged for this entry.
+    pub(crate) fn set_charge(&self, charge: Charge) {
+        *self.lock_charge() = Some(charge);
     }
 
-    /// Whether the caller is the first to uncount this entry: true once after
-    /// [`Self::mark_counted`], false for every later call and for an entry never counted.
-    pub(crate) fn take_counted(&self) -> bool {
-        self.counted.swap(false, Ordering::AcqRel)
+    /// Takes the charge out: `Some` for the first caller after [`Self::set_charge`], `None` for
+    /// every later one and for an entry never charged.
+    pub(crate) fn take_charge(&self) -> Option<Charge> {
+        self.lock_charge().take()
+    }
+
+    pub(crate) fn lock_charge(&self) -> MutexGuard<'_, Option<Charge>> {
+        self.charge.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Write the value. Only the first call is meaningful;

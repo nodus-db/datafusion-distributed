@@ -2,6 +2,7 @@ mod impl_coordinator_channel;
 mod impl_execute_task;
 mod session_builder;
 mod single_write_multi_read;
+mod task_budget;
 mod task_data;
 #[cfg(any(test, feature = "integration"))]
 pub(crate) mod test_utils;
@@ -15,5 +16,10 @@ pub use session_builder::{
     DefaultSessionBuilder, MappedWorkerSessionBuilder, MappedWorkerSessionBuilderExt,
     WorkerQueryContext, WorkerSessionBuilder,
 };
+pub use task_budget::{
+    TaskEntryStats, WORKER_MEMORY_POOL_EXHAUSTED, WORKER_OWNER_TASK_LIMIT_EXCEEDED,
+    WORKER_QUERY_TASK_LIMIT_EXCEEDED, WORKER_TASK_ENTRIES_EXHAUSTED,
+    WORKER_TASK_ENTRY_BYTES_EXHAUSTED,
+};
 pub use task_data::TaskData;
-pub use worker_service::{WORKER_TASK_ENTRIES_EXHAUSTED, Worker};
+pub use worker_service::Worker;

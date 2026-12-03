@@ -67,7 +67,9 @@ pub use work_unit_feed::{
 };
 pub use worker::{
     DefaultSessionBuilder, MappedWorkerSessionBuilder, MappedWorkerSessionBuilderExt, TaskData,
-    WORKER_TASK_ENTRIES_EXHAUSTED, Worker, WorkerQueryContext, WorkerSessionBuilder,
+    TaskEntryStats, WORKER_MEMORY_POOL_EXHAUSTED, WORKER_OWNER_TASK_LIMIT_EXCEEDED,
+    WORKER_QUERY_TASK_LIMIT_EXCEEDED, WORKER_TASK_ENTRIES_EXHAUSTED,
+    WORKER_TASK_ENTRY_BYTES_EXHAUSTED, Worker, WorkerQueryContext, WorkerSessionBuilder,
 };
 
 #[cfg(any(feature = "integration", test))]
