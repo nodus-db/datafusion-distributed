@@ -598,12 +598,13 @@ mod tests {
     use arrow_flight::FlightData;
     use arrow_flight::error::FlightError;
     use datafusion::arrow::array::{
-        Array, ArrayData, ArrayRef, BinaryArray, BinaryViewArray, Int64Array, Int64Builder,
-        LargeStringArray, ListArray, ListBuilder, MapBuilder, StringArray, StringBuilder,
-        StringDictionaryBuilder, StringViewArray, StructArray,
+        Array, ArrayData, ArrayRef, BinaryArray, BinaryViewArray, Int32Array, Int64Array,
+        Int64Builder, LargeStringArray, ListArray, ListBuilder, MapBuilder, RunArray, StringArray,
+        StringBuilder, StringDictionaryBuilder, StringViewArray, StructArray, UnionArray,
     };
+    use datafusion::arrow::buffer::ScalarBuffer;
     use datafusion::arrow::compute::concat_batches;
-    use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Int64Type};
+    use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Int64Type, UnionFields};
     use datafusion::arrow::ipc::{CompressionType, MessageHeader, root_as_message};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::common::DataFusionError;
@@ -751,10 +752,51 @@ mod tests {
         batch_of("m", Arc::new(builder.finish()))
     }
 
+    /// A union of a `Utf8` and an `Int64` child, alternating by row. Dense: a row's offset points
+    /// into its own child, so a slice keeps both children whole. Sparse: both children are as
+    /// long as the union.
+    fn union_batch(rows: usize, payload: usize, dense: bool) -> RecordBatch {
+        let fields = UnionFields::try_new(
+            vec![0, 1],
+            vec![
+                Field::new("s", DataType::Utf8, false),
+                Field::new("n", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+        let types: ScalarBuffer<i8> = (0..rows).map(|i| (i % 2) as i8).collect();
+        let (len_s, len_n) = if dense {
+            (rows.div_ceil(2), rows / 2)
+        } else {
+            (rows, rows)
+        };
+        let offsets = dense.then(|| {
+            (0..rows)
+                .map(|i| (i / 2) as i32)
+                .collect::<ScalarBuffer<i32>>()
+        });
+        let strings = StringArray::from_iter_values((0..len_s).map(|_| "u".repeat(payload)));
+        let numbers = Int64Array::from_iter_values(0..len_n as i64);
+        let children = vec![Arc::new(strings) as ArrayRef, Arc::new(numbers)];
+        let union = UnionArray::try_new(fields, types, offsets, children).unwrap();
+        batch_of("u", Arc::new(union))
+    }
+
+    /// `runs` runs of two rows each over `Utf8` values: a slice keeps every run and value.
+    fn run_end_encoded(runs: usize, payload: usize) -> RecordBatch {
+        let ends = Int32Array::from_iter_values((1..=runs as i32).map(|run| run * 2));
+        let values = StringArray::from_iter_values((0..runs).map(|_| "r".repeat(payload)));
+        batch_of(
+            "r",
+            Arc::new(RunArray::<Int32Type>::try_new(&ends, &values).unwrap()),
+        )
+    }
+
     /// One batch per column kind the bound has to hold for, each several times over the bound
     /// at [`MAX`]: fixed width, variable length (`Utf8`, `LargeUtf8`, `Binary` and both view
     /// types), validity bitmaps, offsets without values, dictionaries, `List`, `List` of
-    /// variable length, `Struct` of `List`, `Map`, and many small rows.
+    /// variable length, `Struct` of `List`, `Map`, `Union` (dense and sparse),
+    /// `RunEndEncoded`, and many small rows.
     fn cases() -> Vec<(&'static str, RecordBatch)> {
         vec![
             ("utf8", wide(300, 1024)),
@@ -769,6 +811,9 @@ mod tests {
             ("list_of_utf8", list_of_utf8(600, 4)),
             ("struct_of_list", struct_of_list_batch(512, 16)),
             ("map", map_batch(1000, 8)),
+            ("dense_union", union_batch(600, 1024, true)),
+            ("sparse_union", union_batch(300, 1024, false)),
+            ("run_end_encoded", run_end_encoded(300, 1024)),
             ("many_small_rows", int64s(200_000)),
         ]
     }
