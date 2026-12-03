@@ -68,6 +68,11 @@ extensions_options! {
         /// bounded by `worker_connection_buffer_budget_bytes + max_message_bytes` on the consumer,
         /// and by three messages per served partition on the producer (two queued, one in flight);
         /// a row above the bound counts at its own size in place of `max_message_bytes`.
+        /// A consumer reserves the batch it decodes, at its raw size, in its task's pool until it
+        /// pulls the next one (the queue holds the encoded message, which is smaller when the
+        /// data compresses); a pool that cannot reserve it ends the stream with
+        /// `ResourcesExhausted`. Only messages that cross a gRPC hop are bounded or reserved: a
+        /// stage routed to the coordinator's own worker is read in process.
         /// Set to 0 (the default) to send batches as they come.
         pub max_message_bytes: usize, default = 0
         /// Calculates the task count of the different stages at execution time, based on runtime

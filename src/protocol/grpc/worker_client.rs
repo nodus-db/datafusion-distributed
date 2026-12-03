@@ -299,6 +299,25 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
             });
             let stream = FlightRecordBatchStream::new_from_flight_data(stream);
             let stream = stream.map_err(map_flight_to_datafusion_error);
+            // The queue's reservation above is the message's encoded size and is released when the
+            // message leaves the queue, before it is decoded. The decoded batch is raw memory the
+            // consumer holds until it pulls the next one (a compressible row is far wider decoded
+            // than on the wire): reserve it, replacing the previous batch's bytes, so the exchange
+            // never holds a decoded row the pool did not admit. A pool that cannot reserve it ends
+            // the stream with the same typed `ResourcesExhausted` as the producer's admission.
+            let decoded =
+                MemoryConsumer::new("WorkerConnectionDecoded").register(ctx.memory_pool());
+            let stream = stream.map(move |batch| {
+                let batch = batch?;
+                let bytes = batch.get_array_memory_size();
+                decoded.try_resize(bytes).map_err(|error| {
+                    DataFusionError::ResourcesExhausted(format!(
+                        "a decoded batch of {bytes} bytes from a worker's exchange cannot be held: \
+                         the memory pool cannot reserve it: {error}"
+                    ))
+                })?;
+                Ok::<RecordBatch, DataFusionError>(batch)
+            });
             let stream = stream.with_elapsed_compute(elapsed_compute_clone.clone());
 
             // When the stream is dropped, cancel the background task to ensure prompt cleanup.
