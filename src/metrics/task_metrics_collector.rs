@@ -339,11 +339,24 @@ mod tests {
         )
         .await
         .unwrap();
+        // The planner wraps the file scan in a `DistributedLeafExec` (a leaf: `children()` is empty
+        // and `name()` is "DistributedLeafExec"), so a plain `DataSourceExec` is never a node of
+        // the plan. The leaf carries the scan's metrics, and the test asserts that what it wraps
+        // is a `DataSourceExec`.
         let mut scans = 0;
         rewritten
             .apply(|node| {
-                if node.name() == "DataSourceExec" {
+                // The leaf may sit under a `MetricsWrapperExec`; the metrics are the wrapper's.
+                let inner = node
+                    .downcast_ref::<crate::execution_plans::MetricsWrapperExec>()
+                    .map_or(node, |wrapper| wrapper.inner());
+                if let Some(leaf) = inner.downcast_ref::<crate::DistributedLeafExec>() {
                     scans += 1;
+                    assert_eq!(
+                        leaf.original().name(),
+                        "DataSourceExec",
+                        "the leaf wraps the scan"
+                    );
                     let metrics = node.metrics().unwrap_or_default();
                     assert!(
                         metrics.iter().any(|m| m.value().name() == "bytes_scanned"),
