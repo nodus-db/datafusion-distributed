@@ -1,4 +1,4 @@
-use crate::protocol::LocalWorkerContext;
+use crate::protocol::{LocalWorkerContext, LocalWorkerRef};
 use crate::worker::task_budget::{Removal, TaskEntryBudget, TaskEntryStats, TaskLimits};
 use crate::worker::{SingleWriteMultiRead, WorkerSessionBuilder};
 use crate::{DefaultSessionBuilder, TaskData, TaskKey};
@@ -9,7 +9,7 @@ use moka::future::Cache;
 use moka::ops::compute::{CompResult, Op};
 use std::borrow::Cow;
 use std::future::ready;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::runtime::Handle;
 use url::Url;
@@ -155,6 +155,42 @@ pub struct Worker {
     pub(super) session_builder: Arc<dyn WorkerSessionBuilder + Send + Sync>,
     pub(crate) max_message_size: Option<usize>,
     pub(super) version: Cow<'static, str>,
+}
+
+/// What the context of a task keeps of its [Worker]: all of it, except a strong hold of the task
+/// cache. The task's data lives in that cache and holds the context, so a strong [Worker] there
+/// would be a reference cycle that frees nothing while the entry is cached: not after a panic of
+/// the task that was to remove the entry, not when the runtime shuts down under a live task.
+/// With this weak side the cache is freed with the last [Worker] handle, and the entries and
+/// their bytes with it.
+#[derive(Clone)]
+pub(crate) struct WeakWorker {
+    runtime: Arc<RuntimeEnv>,
+    task_data_entries: Weak<TaskDataEntries>,
+    task_entry_budget: Arc<TaskEntryBudget>,
+    task_limits: TaskLimits,
+    task_owner_header: Option<HeaderName>,
+    task_entry_deadline: Option<Duration>,
+    session_builder: Arc<dyn WorkerSessionBuilder + Send + Sync>,
+    max_message_size: Option<usize>,
+    version: Cow<'static, str>,
+}
+
+impl WeakWorker {
+    /// The worker, or `None` once every handle of it is gone.
+    pub(crate) fn upgrade(&self) -> Option<Worker> {
+        Some(Worker {
+            runtime: Arc::clone(&self.runtime),
+            task_data_entries: self.task_data_entries.upgrade()?,
+            task_entry_budget: Arc::clone(&self.task_entry_budget),
+            task_limits: self.task_limits,
+            task_owner_header: self.task_owner_header.clone(),
+            task_entry_deadline: self.task_entry_deadline,
+            session_builder: Arc::clone(&self.session_builder),
+            max_message_size: self.max_message_size,
+            version: self.version.clone(),
+        })
+    }
 }
 
 impl Default for Worker {
@@ -312,8 +348,23 @@ impl Worker {
     /// unnecessary network hops.
     pub fn to_local_worker_context(&self, self_url: Url) -> LocalWorkerContext {
         LocalWorkerContext {
-            local_worker: self.clone(),
+            local_worker: LocalWorkerRef::Strong(self.clone()),
             self_url,
+        }
+    }
+
+    /// The side of this worker a task's own context keeps ([WeakWorker]).
+    pub(crate) fn downgrade(&self) -> WeakWorker {
+        WeakWorker {
+            runtime: Arc::clone(&self.runtime),
+            task_data_entries: Arc::downgrade(&self.task_data_entries),
+            task_entry_budget: Arc::clone(&self.task_entry_budget),
+            task_limits: self.task_limits,
+            task_owner_header: self.task_owner_header.clone(),
+            task_entry_deadline: self.task_entry_deadline,
+            session_builder: Arc::clone(&self.session_builder),
+            max_message_size: self.max_message_size,
+            version: self.version.clone(),
         }
     }
 

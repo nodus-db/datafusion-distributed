@@ -2,7 +2,7 @@ use crate::MaybeEncoded;
 use crate::common::TreeNodeExt;
 use crate::events::{WorkerPlanRewriteEvent, WorkerPlanRewriteHandlers};
 use crate::execution_plans::SamplerExec;
-use crate::protocol::LocalWorkerContext;
+use crate::protocol::{LocalWorkerContext, LocalWorkerRef};
 use crate::work_unit_feed::{RemoteWorkUnitFeedRegistry, set_work_unit_received_time};
 use crate::worker::task_budget::Removal;
 use crate::worker::task_data::TaskDataMetrics;
@@ -71,7 +71,9 @@ impl Worker {
                     task_count: request.task_count,
                 }))
                 .with_extension(Arc::new(LocalWorkerContext {
-                    local_worker: self.clone(),
+                    // Weak side: the task's data holds this context and the cache holds the task's
+                    // data, so a strong worker here would be a cycle (see [WeakWorker]).
+                    local_worker: LocalWorkerRef::Weak(self.downgrade()),
                     self_url: request.target_worker_url,
                 }))
                 .with_distributed_option_extension_from_headers::<DistributedConfig>(&headers)?;

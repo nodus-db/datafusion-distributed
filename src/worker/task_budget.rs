@@ -20,10 +20,9 @@
 
 use crate::worker::SingleWriteMultiRead;
 use crate::worker::worker_service::ResultTaskData;
-use datafusion::common::DataFusionError;
+use datafusion::common::{DataFusionError, HashMap};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use moka::notification::RemovalCause;
-use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -244,6 +243,7 @@ impl TaskEntryBudget {
     }
 
     /// The entries counted now.
+    #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.state().worker.entries
     }
@@ -372,7 +372,7 @@ impl TaskEntryBudget {
             query: charge.query,
             owner,
             bytes,
-            _reservation: reservation,
+            reservation: Some(reservation),
         })))
     }
 
@@ -418,7 +418,7 @@ pub(crate) struct ByteReservation {
     query: Uuid,
     owner: Option<Arc<str>>,
     bytes: usize,
-    _reservation: MemoryReservation,
+    reservation: Option<MemoryReservation>,
 }
 
 impl fmt::Debug for ByteReservation {
@@ -431,6 +431,9 @@ impl fmt::Debug for ByteReservation {
 
 impl Drop for ByteReservation {
     fn drop(&mut self) {
+        // The pool first, so the ledgers never count less than the pool holds: an admission the
+        // ledgers pass is never refused by the pool for bytes this task is still giving back.
+        drop(self.reservation.take());
         let mut state = self.budget.state();
         state.worker.bytes = state.worker.bytes.saturating_sub(self.bytes);
         give_back(&mut state.queries, &self.query, 0, self.bytes);
@@ -449,7 +452,7 @@ mod tests {
     use datafusion::arrow::datatypes::Schema;
     use datafusion::common::Result;
     use datafusion::execution::memory_pool::GreedyMemoryPool;
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::prelude::SessionContext;
@@ -457,6 +460,8 @@ mod tests {
     use futures::channel::mpsc::UnboundedSender;
     use futures::stream::BoxStream;
     use http::{HeaderMap, HeaderValue};
+    use std::sync::Weak;
+    use std::task::Poll;
     use std::time::Duration;
     use url::Url;
 
@@ -506,6 +511,17 @@ mod tests {
         _out: BoxStream<'static, Result<WorkerToCoordinatorMsg>>,
     }
 
+    fn request(key: TaskKey, plan: MaybeEncoded<Arc<dyn ExecutionPlan>>) -> SetPlanRequest {
+        SetPlanRequest {
+            task_key: key,
+            task_count: 1,
+            plan,
+            work_unit_feed_declarations: vec![],
+            target_worker_url: Url::parse("http://localhost:0").unwrap(),
+            query_start_time_ns: 0,
+        }
+    }
+
     async fn open(
         worker: &Worker,
         headers: HeaderMap,
@@ -513,14 +529,7 @@ mod tests {
         plan: MaybeEncoded<Arc<dyn ExecutionPlan>>,
     ) -> Result<Coordinator> {
         let (tx, rx) = futures::channel::mpsc::unbounded();
-        let request = SetPlanRequest {
-            task_key: key,
-            task_count: 1,
-            plan,
-            work_unit_feed_declarations: vec![],
-            target_worker_url: Url::parse("http://localhost:0").unwrap(),
-            query_start_time_ns: 0,
-        };
+        let request = request(key, plan);
         let out = worker
             .coordinator_channel(headers, request, rx.boxed())
             .await?;
@@ -617,7 +626,11 @@ mod tests {
 
         budget.uncount(&guards[0].entry, Removal::Ended);
         budget.uncount(&guards[1].entry, Removal::Ended);
-        assert_eq!(worker.task_entry_stats().owners, 1, "t1 still has a ledger");
+        assert_eq!(
+            worker.task_entry_stats().owners,
+            1,
+            "only t2 still has a ledger"
+        );
         budget.adopt(&guards[4].entry, Some(&t1), 0, &pool).unwrap();
     }
 
@@ -762,7 +775,7 @@ mod tests {
         };
         assert!(
             !matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "the decode failure is a refusal: {error}"
+            "the decode failure is typed as a refusal: {error}"
         );
         let mut bytes = encoded_plan();
         bytes.extend([0_u8; 64]);
@@ -856,6 +869,139 @@ mod tests {
         settled(&worker).await;
         assert_eq!(worker.task_entry_stats().ended, 1);
         drop(coordinator);
+    }
+
+    /// The two big owners of a worker, weakly: what a freed worker leaves nothing of.
+    struct Weaks {
+        runtime: Weak<RuntimeEnv>,
+        budget: Weak<TaskEntryBudget>,
+    }
+
+    impl Weaks {
+        fn of(worker: &Worker) -> Self {
+            Self {
+                runtime: Arc::downgrade(&worker.runtime),
+                budget: Arc::downgrade(&worker.task_entry_budget),
+            }
+        }
+
+        fn freed(&self) -> bool {
+            self.runtime.upgrade().is_none() && self.budget.upgrade().is_none()
+        }
+
+        /// Waits until both are gone; fails the cell if they never are.
+        async fn assert_freed(&self, what: &str) {
+            let freed = tokio::time::timeout(Duration::from_secs(10), async {
+                while !self.freed() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert!(freed.is_ok(), "{what}: the worker is still held");
+        }
+    }
+
+    /// W9: a worker whose task ended is freed with its last handle: its runtime and its budget
+    /// have no owner left (the task's data does not keep the worker alive through the cache).
+    #[tokio::test]
+    async fn w9_a_worker_and_its_coordinator_dropped_leave_nothing_held() {
+        let worker = Worker::default().with_max_task_entry_bytes(1 << 20);
+        let weaks = Weaks::of(&worker);
+        let coordinator = open(
+            &worker,
+            HeaderMap::new(),
+            key(Uuid::new_v4(), 1),
+            MaybeEncoded::Encoded(encoded_plan()),
+        )
+        .await
+        .unwrap();
+        drop(coordinator);
+        settled(&worker).await;
+        drop(worker);
+        weaks.assert_freed("after the coordinator ended").await;
+    }
+
+    /// W10: the worker handle dropped FIRST, the coordinator left connected and silent: the
+    /// worker is freed when the deadline ends the task.
+    #[tokio::test]
+    async fn w10_a_worker_dropped_under_a_silent_coordinator_is_freed_at_the_deadline() {
+        let worker = Worker::default().with_task_entry_deadline(Duration::from_millis(100));
+        let weaks = Weaks::of(&worker);
+        let coordinator = open(
+            &worker,
+            HeaderMap::new(),
+            key(Uuid::new_v4(), 1),
+            MaybeEncoded::Encoded(encoded_plan()),
+        )
+        .await
+        .unwrap();
+        drop(worker);
+        weaks.assert_freed("at the deadline").await;
+        drop(coordinator);
+    }
+
+    /// W11: the task that was to remove the entry panics. The entry stays in the cache, and the
+    /// worker is still freed with its last handle: the cached task data holds no strong worker.
+    #[tokio::test]
+    async fn w11_a_panic_of_the_removing_task_leaves_nothing_held_after_the_worker_drops() {
+        let worker = Worker::default().with_max_task_entry_bytes(1 << 20);
+        let weaks = Weaks::of(&worker);
+        let panicking =
+            futures::stream::poll_fn(|_| -> Poll<Option<Result<CoordinatorToWorkerMsg>>> {
+                panic!("the coordinator's stream panics")
+            });
+        let answers = worker
+            .coordinator_channel(
+                HeaderMap::new(),
+                request(
+                    key(Uuid::new_v4(), 1),
+                    MaybeEncoded::Encoded(encoded_plan()),
+                ),
+                panicking.boxed(),
+            )
+            .await
+            .unwrap();
+        // Let the task run into its panic, then drop every handle.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            worker.task_entry_stats().entries,
+            1,
+            "the panicked task removed nothing"
+        );
+        drop(answers);
+        drop(worker);
+        weaks.assert_freed("after the task panicked").await;
+    }
+
+    /// W12: the runtime shuts down under a live task, so no task ever removes the entry; the worker
+    /// is still freed with its last handle.
+    #[test]
+    fn w12_a_runtime_that_shuts_down_under_a_live_task_leaves_nothing_held() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let worker = Worker::default().with_max_task_entry_bytes(1 << 20);
+        let weaks = Weaks::of(&worker);
+        let coordinator = runtime
+            .block_on(open(
+                &worker,
+                HeaderMap::new(),
+                key(Uuid::new_v4(), 1),
+                MaybeEncoded::Encoded(encoded_plan()),
+            ))
+            .unwrap();
+        drop(runtime);
+        drop(coordinator);
+        drop(worker);
+        let waited = std::time::Instant::now();
+        while !weaks.freed() {
+            assert!(
+                waited.elapsed() < Duration::from_secs(10),
+                "the worker is still held after its runtime shut down"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// W6: continuous load. Rounds of concurrent statements of several stages each, a third of them
