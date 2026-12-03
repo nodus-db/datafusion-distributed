@@ -13,7 +13,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{HashMap, JoinType, Result, plan_err};
+use datafusion::common::{DataFusionError, HashMap, JoinType, Result, plan_err};
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
@@ -212,8 +212,17 @@ impl<'a> InjectNetworkBoundaryContext<'a> {
         Ok(task_count)
     }
 
-    fn fetch_add_stage_id(&self) -> usize {
-        self.stage_id.fetch_add(1, Ordering::Acquire)
+    /// The next stage id (1, 2, ...). A plan with a stage above `max_stages_per_statement` is
+    /// refused here, before the stage is built, so no task of it is ever placed.
+    fn fetch_add_stage_id(&self) -> Result<usize> {
+        let id = self.stage_id.fetch_add(1, Ordering::Acquire);
+        let limit = self.d_cfg.max_stages_per_statement;
+        if limit != 0 && id > limit {
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "plan_stage_limit_exceeded: stage={id} limit={limit}"
+            )));
+        }
+        Ok(id)
     }
 }
 
@@ -326,7 +335,7 @@ async fn _inject_network_boundaries(
     {
         let input_stage = LocalStage {
             query_id: nb_ctx.query_id,
-            num: nb_ctx.fetch_add_stage_id(),
+            num: nb_ctx.fetch_add_stage_id()?,
             plan: nb_ctx.plan_with_task_count(plan, task_count),
             tasks: task_count.as_usize(),
             metrics_set: Default::default(),
@@ -345,7 +354,7 @@ async fn _inject_network_boundaries(
     else if let Some(_b_exec) = plan.downcast_ref::<BroadcastExec>() {
         let input_stage = LocalStage {
             query_id: nb_ctx.query_id,
-            num: nb_ctx.fetch_add_stage_id(),
+            num: nb_ctx.fetch_add_stage_id()?,
             plan: nb_ctx.plan_with_task_count(plan, task_count),
             tasks: task_count.as_usize(),
             metrics_set: Default::default(),
@@ -367,7 +376,7 @@ async fn _inject_network_boundaries(
     {
         let input_stage = LocalStage {
             query_id: nb_ctx.query_id,
-            num: nb_ctx.fetch_add_stage_id(),
+            num: nb_ctx.fetch_add_stage_id()?,
             plan: nb_ctx.plan_with_task_count(plan, task_count),
             tasks: task_count.as_usize(),
             metrics_set: Default::default(),

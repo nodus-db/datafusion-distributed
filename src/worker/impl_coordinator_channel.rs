@@ -4,7 +4,7 @@ use crate::execution_plans::SamplerExec;
 use crate::protocol::LocalWorkerContext;
 use crate::work_unit_feed::{RemoteWorkUnitFeedRegistry, set_work_unit_received_time};
 use crate::worker::task_data::TaskDataMetrics;
-use crate::worker::worker_service::TaskEntryGuard;
+use crate::worker::worker_service::{TaskEntryGuard, remove_task_entry};
 use crate::{
     BroadcastExec, CoordinatorToWorkerMsg, DistributedConfig, DistributedExt,
     DistributedTaskContext, SetPlanRequest, TaskData, TaskMetrics, Worker, WorkerQueryContext,
@@ -34,7 +34,8 @@ impl Worker {
 
         // The coordinator can go away while the plan is being set (its query failed or was
         // cancelled); the guard then removes the entry it never wrote.
-        let entry = TaskEntryGuard::get(&self.task_data_entries, key).await;
+        let entry =
+            TaskEntryGuard::get(&self.task_data_entries, &self.task_entry_budget, key).await?;
 
         let mut remote_work_unit_feed_registry = RemoteWorkUnitFeedRegistry::default();
         for decl in request.work_unit_feed_declarations {
@@ -120,6 +121,7 @@ impl Worker {
         // Continue reading remaining messages (work unit feed data) in the background.
         let mut work_unit_senders = Some(remote_work_unit_feed_registry.senders);
         let task_data_entries = Arc::clone(&self.task_data_entries);
+        let task_entry_budget = Arc::clone(&self.task_entry_budget);
 
         // This tokio task takes ownership of the `oneshot::Sender<pb::TaskMetrics>` that keeps
         // alive the worker->coordinator stream. as soon as this task ends, the runtime metrics
@@ -186,7 +188,7 @@ impl Worker {
                     );
                 }
             }
-            task_data_entries.invalidate(&key).await;
+            remove_task_entry(&task_data_entries, &task_entry_budget, &key).await;
             // Moka keeps an invalidated value referenced from its pending write log until the next
             // housekeeping pass, which only another cache operation triggers. Without draining it,
             // the last task of a query keeps its plan, session (memory pool) and open streams to

@@ -22,7 +22,12 @@ impl Worker {
     ) -> Result<(Vec<SendableRecordBatchStream>, Arc<TaskContext>)> {
         // The reader can go away or time out before the plan is set (its query failed or was
         // cancelled); the guard then removes the entry it was waiting on.
-        let entry = TaskEntryGuard::get(&self.task_data_entries, request.task_key).await;
+        let entry = TaskEntryGuard::get(
+            &self.task_data_entries,
+            &self.task_entry_budget,
+            request.task_key,
+        )
+        .await?;
 
         // Other request is responsible for writing the plan that belongs to this TaskKey, so
         // we'll resolve immediately if it was already there, or wait until it's ready.
