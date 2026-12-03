@@ -1360,7 +1360,7 @@ mod tests {
     #[tokio::test]
     async fn a_row_larger_than_the_pool_ends_the_stream_typed_and_releases_the_pool() {
         let pool = greedy(32 * 1024);
-        let batches = vec![wide(4, 1024), noise(1, 64 * 1024), wide(4, 1024)];
+        let batches = vec![noise(4, 1024), noise(1, 64 * 1024), noise(4, 1024)];
         let encoder = build_flight_data_stream(stream_of(batches), None, 8 * 1024).unwrap();
         let items: Vec<_> = merge(vec![encoder], &pool, 8 * 1024).collect().await;
         assert!(items.len() >= 2, "{} items", items.len());
@@ -1396,7 +1396,7 @@ mod tests {
         let row = noise(1, 2 * SHARE);
         for compression in CODECS {
             let pool = greedy(BUDGET);
-            let batches = vec![wide(8, 1024), row.clone(), wide(8, 1024)];
+            let batches = vec![noise(8, 1024), row.clone(), noise(8, 1024)];
             let encoder = build_flight_data_stream(stream_of(batches), compression, SHARE).unwrap();
             let (peak, items) = read_slowly(merge(vec![encoder], &pool, SHARE), &pool).await;
             let sent: Vec<FlightData> = items
