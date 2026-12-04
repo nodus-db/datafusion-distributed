@@ -27,7 +27,11 @@ pub(crate) fn new_task_data_entries(
     let budget = Arc::clone(budget);
     Cache::builder()
         .time_to_idle(time_to_idle)
-        .eviction_listener(move |_key, entry, cause| budget.uncount_on_expiry(&entry, cause))
+        .eviction_listener(
+            move |_key, entry: Arc<SingleWriteMultiRead<ResultTaskData>>, cause| {
+                budget.uncount_on_expiry(&entry, cause)
+            },
+        )
         .build()
 }
 
@@ -446,9 +450,11 @@ mod tests {
         Arc::new(
             Cache::builder()
                 .expire_after(ExpireShortFor(short))
-                .eviction_listener(move |_key, entry, cause| {
-                    budget.uncount_on_expiry(&entry, cause)
-                })
+                .eviction_listener(
+                    move |_key, entry: Arc<SingleWriteMultiRead<ResultTaskData>>, cause| {
+                        budget.uncount_on_expiry(&entry, cause)
+                    },
+                )
                 .build(),
         )
     }

@@ -343,7 +343,7 @@ impl TaskEntryBudget {
             }
         }
         let reservation = if bytes > 0 {
-            let mut reservation = MemoryConsumer::new(POOL_CONSUMER).register(pool);
+            let reservation = MemoryConsumer::new(POOL_CONSUMER).register(pool);
             if let Err(error) = reservation.try_grow(bytes) {
                 state.stats.refused_pool += 1;
                 return Err(DataFusionError::ResourcesExhausted(format!(
