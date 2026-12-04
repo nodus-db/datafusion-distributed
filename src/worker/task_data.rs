@@ -30,6 +30,9 @@ pub struct TaskData {
     /// The bytes charged for this task's plan in the worker's ledgers and memory pool, given back
     /// when the last clone of this `TaskData` is dropped. An executing partition stream holds the
     /// plan, not this: the charge ends with the data, not with the last stream.
+    ///
+    /// Held for its `Drop` and never read, so it is exempt from the dead-code lint.
+    #[allow(dead_code)]
     pub(super) reservation: Option<Arc<ByteReservation>>,
 }
 
