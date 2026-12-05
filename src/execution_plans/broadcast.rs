@@ -186,7 +186,17 @@ impl ExecutionPlan for BroadcastExec {
                     match msg {
                         Ok(record_batch) => {
                             let reservation = mem_consumer.clone_with_new_id().register(&pool);
-                            reservation.grow(record_batch.get_array_memory_size());
+                            // `try_grow`, never `grow`: the queue retains every batch until its
+                            // consumers drop, so an infallible grow would let the build side
+                            // exceed the pool. Refuse cleanly with ResourcesExhausted instead; every
+                            // consumer (including late replays) sees the batches already queued,
+                            // then the error. No data is silently cut.
+                            if let Err(err) =
+                                reservation.try_grow(record_batch.get_array_memory_size())
+                            {
+                                queue.push(Err(Arc::new(err)));
+                                break;
+                            }
                             queue.push(Ok((record_batch, Arc::new(reservation))));
                         }
                         Err(err) => {
@@ -560,6 +570,57 @@ mod tests {
         assert_int32_batch_values(&batches[0], &[0]);
         assert_int32_batch_values(&batches[1], &[1]);
         assert_int32_batch_values(&batches[2], &[2]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn broadcast_exec_refuses_input_larger_than_the_pool() -> Result<()> {
+        use datafusion::execution::memory_pool::MemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::prelude::SessionConfig;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batch = |base: i32| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int32Array::from_iter_values(base..base + 1024))],
+            )
+        };
+        let first = batch(0)?;
+        // The pool fits one batch but not two.
+        let limit = first.get_array_memory_size() * 3 / 2;
+        let input = Arc::new(MockExec::new_partitioned(
+            vec![vec![Ok(first), batch(1024), batch(2048)]],
+            Arc::clone(&schema),
+        ));
+        let broadcast = Arc::new(BroadcastExec::new(input, 2));
+
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(limit, 1.0)
+            .build_arc()?;
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+        let task_ctx = ctx.task_ctx();
+
+        // Both the first consumer and a late consumer end in ResourcesExhausted, after
+        // receiving only the batch that fitted (nothing is cut silently, nothing over-grown).
+        for partition in [0, 1] {
+            let mut stream = broadcast.execute(partition, task_ctx.clone())?;
+            let mut rows = 0;
+            let err = loop {
+                match stream.next().await {
+                    Some(Ok(b)) => rows += b.num_rows(),
+                    Some(Err(e)) => break e,
+                    None => panic!("broadcast over the pool limit must fail, not end cleanly"),
+                }
+            };
+            assert!(
+                matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
+                "expected ResourcesExhausted, got {err}"
+            );
+            assert_eq!(rows, 1024);
+        }
+        assert!(task_ctx.memory_pool().reserved() <= limit);
 
         Ok(())
     }
