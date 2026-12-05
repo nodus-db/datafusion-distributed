@@ -576,16 +576,15 @@ mod tests {
 
     #[tokio::test]
     async fn broadcast_exec_refuses_input_larger_than_the_pool() -> Result<()> {
-        use datafusion::execution::memory_pool::MemoryPool;
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;
         use datafusion::prelude::SessionConfig;
 
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
-        let batch = |base: i32| {
-            RecordBatch::try_new(
+        let batch = |base: i32| -> Result<RecordBatch> {
+            Ok(RecordBatch::try_new(
                 Arc::clone(&schema),
                 vec![Arc::new(Int32Array::from_iter_values(base..base + 1024))],
-            )
+            )?)
         };
         let first = batch(0)?;
         // The pool fits one batch but not two.
