@@ -446,8 +446,9 @@ impl Drop for ByteReservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::task_data::TaskDataMetrics;
     use crate::worker::worker_service::{TaskEntryGuard, new_task_data_entries, remove_task_entry};
-    use crate::{CoordinatorToWorkerMsg, MaybeEncoded, SetPlanRequest, Worker};
+    use crate::{CoordinatorToWorkerMsg, MaybeEncoded, SetPlanRequest, TaskData, Worker};
     use crate::{TaskKey, WorkerToCoordinatorMsg};
     use datafusion::arrow::datatypes::Schema;
     use datafusion::common::Result;
@@ -460,7 +461,7 @@ mod tests {
     use futures::channel::mpsc::UnboundedSender;
     use futures::stream::BoxStream;
     use http::{HeaderMap, HeaderValue};
-    use std::sync::Weak;
+    use std::sync::{OnceLock, Weak};
     use std::task::Poll;
     use std::time::Duration;
     use url::Url;
@@ -1002,6 +1003,45 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// W13: a removed entry gives its task's bytes back at once, while something else still holds
+    /// the entry (moka keeps a removed value in its op logs until its next housekeeping pass, which
+    /// only another cache operation runs): no housekeeping, no wait.
+    #[tokio::test]
+    async fn w13_a_removed_entry_gives_its_bytes_back_while_it_is_still_held() {
+        const BYTES: usize = 100;
+        let worker = Worker::default();
+        let task = key(Uuid::new_v4(), 1);
+        let guard = get(&worker, task).await.unwrap();
+        let reservation = worker
+            .task_entry_budget
+            .adopt(&guard.entry, None, BYTES, &pool_of(&worker))
+            .unwrap();
+        let task_data = TaskData {
+            task_ctx: SessionContext::new().task_ctx(),
+            base_plan: plan(),
+            final_plan: Arc::new(OnceLock::new()),
+            metrics_tx: Arc::new(std::sync::Mutex::new(None)),
+            task_data_metrics: Arc::new(TaskDataMetrics::new(0)),
+            reservation,
+        };
+        guard.entry.write(Ok(task_data)).unwrap();
+        let held = Arc::clone(&guard.entry);
+        drop(guard);
+        assert_eq!(worker.task_entry_stats().bytes, BYTES);
+        assert_eq!(worker.runtime.memory_pool.reserved(), BYTES);
+
+        let (entries, budget) = (&worker.task_data_entries, &worker.task_entry_budget);
+        remove_task_entry(entries, budget, &task, Removal::Ended).await;
+        let stats = worker.task_entry_stats();
+        assert_eq!((stats.entries, stats.bytes, stats.ended), (0, 0, 1));
+        assert_eq!(
+            worker.runtime.memory_pool.reserved(),
+            0,
+            "the held entry kept the task's bytes"
+        );
+        assert!(!held.is_set(), "the held entry kept the task's data");
     }
 
     /// W6: continuous load. Rounds of concurrent statements of several stages each, a third of them

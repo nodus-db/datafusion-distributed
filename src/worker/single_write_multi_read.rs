@@ -99,6 +99,13 @@ impl<T: Clone> SingleWriteMultiRead<T> {
         Ok(())
     }
 
+    /// Drops the written value, if any. A removed entry can stay referenced for a while (moka keeps
+    /// a removed value in its op logs until its next housekeeping pass), so the remover drops the
+    /// value itself instead of leaving it to whichever holder of the entry lets go last.
+    pub(crate) fn clear(&self) {
+        drop(self.tx.send_replace(None));
+    }
+
     /// Whether a writer has placed a value.
     pub(crate) fn is_set(&self) -> bool {
         self.rx.borrow().is_some()

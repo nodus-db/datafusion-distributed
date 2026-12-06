@@ -35,7 +35,9 @@ pub(crate) fn new_task_data_entries(
         .build()
 }
 
-/// Removes the entry of `key` and gives its charge back, counted as `cause`.
+/// Removes the entry of `key` and gives its charge back, counted as `cause`. The task data the
+/// entry holds (its plan's byte charge, its session and the memory pool in it) is dropped here,
+/// however long anything else keeps the entry; a failed plan's error stays for its readers.
 pub(crate) async fn remove_task_entry(
     entries: &TaskDataEntries,
     budget: &TaskEntryBudget,
@@ -44,6 +46,9 @@ pub(crate) async fn remove_task_entry(
 ) {
     if let Some(entry) = entries.remove(key).await {
         budget.uncount(&entry, cause);
+        if cause != Removal::SetFailed {
+            entry.clear();
+        }
     }
 }
 
