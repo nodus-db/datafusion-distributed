@@ -24,7 +24,21 @@ pub(crate) static DEFAULT_CHANNEL_RESOLVER_PER_RUNTIME: LazyLock<
         /* Arc<RuntimeEnv> pointer address */ usize,
         /* ChannelResolver that reuses built channels */ Arc<DefaultChannelResolver>,
     >,
-> = LazyLock::new(|| moka::sync::Cache::builder().max_capacity(256).build());
+> = LazyLock::new(|| {
+    moka::sync::Cache::builder()
+        .max_capacity(256)
+        // A fallback entry outlives the session that made it, so it must not pin a socket forever
+        // after the session's own close has run (FdLeak37, D8).
+        .time_to_idle(Duration::from_secs(5 * 60))
+        .build()
+});
+
+/// Drops every per-`RuntimeEnv` fallback resolver, closing the connections they still hold. A
+/// traversal calls this when it ends: rounds that carried no resolver of their own would otherwise
+/// leave one entry, and its channels, for the life of the process.
+pub fn clear_default_channel_resolvers() {
+    DEFAULT_CHANNEL_RESOLVER_PER_RUNTIME.invalidate_all();
+}
 
 pub type BoxCloneSyncChannel = tower::util::BoxCloneSyncService<
     http::Request<Body>,
@@ -61,6 +75,13 @@ impl Default for DefaultChannelResolver {
 }
 
 impl DefaultChannelResolver {
+    /// Drops every cached channel, closing the connections it holds. Call it when the scope that
+    /// owned the resolver ends: the idle timeout alone keeps a socket open for five minutes after
+    /// the last use, which a traversal of many rounds multiplies.
+    pub fn invalidate_all(&self) {
+        self.cache.invalidate_all();
+    }
+
     /// Gets the cached [BoxCloneSyncChannel] for the given URL, or builds a new one.
     pub async fn get_channel(&self, url: &Url) -> Result<BoxCloneSyncChannel, DataFusionError> {
         let channel = self.cache.get_with_by_ref(url, move || {

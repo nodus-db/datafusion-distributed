@@ -10,7 +10,9 @@ mod worker_service;
 // TODO: this should not be exposed.
 pub(crate) use channel_resolver::DEFAULT_CHANNEL_RESOLVER_PER_RUNTIME;
 
-pub use channel_resolver::{BoxCloneSyncChannel, DefaultChannelResolver};
+pub use channel_resolver::{
+    BoxCloneSyncChannel, DefaultChannelResolver, clear_default_channel_resolvers,
+};
 pub use observability::{
     GetClusterWorkersRequest, GetClusterWorkersResponse, GetTaskProgressRequest,
     GetTaskProgressResponse, ObservabilityService, ObservabilityServiceClient,
