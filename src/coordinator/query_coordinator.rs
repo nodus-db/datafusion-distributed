@@ -97,14 +97,10 @@ impl QueryCoordinator {
         NotifyGuard(Arc::clone(&self.end_stream_notifier))
     }
 
-    /// Blocks until all background tasks have finished (e.g., sending WorkUnit feeds, or collecting
-    /// metrics)
-    pub(super) async fn drain_pending_tasks(self) -> Result<()> {
-        let join_set = std::mem::take(self.join_set.lock().unwrap().deref_mut());
-        for res in join_set.join_all().await {
-            res?;
-        }
-        Ok(())
+    /// Takes the query's background tasks (e.g., sending plans and WorkUnit feeds), all spawned
+    /// while the plan is prepared, so the caller can watch them while the head stage runs.
+    pub(super) fn take_pending_tasks(&self) -> JoinSet<Result<()>> {
+        std::mem::take(self.join_set.lock().unwrap().deref_mut())
     }
 }
 
@@ -151,10 +147,24 @@ impl<'a> StageCoordinator<'a> {
             task_number: task_i,
         };
 
+        // The plan send's latency counts from here, so it includes a remote plan's encoding.
+        let start = Instant::now();
+
+        // A plan for a remote worker is encoded here, before anything is dispatched, so that an
+        // encode error fails `send_plan_task` itself and with it the query, before the head stage
+        // runs. A failure after dispatch fails the query from `DistributedExec::execute`, which
+        // watches the send tasks while the head stage runs.
+        let local_worker =
+            LocalWorkerContext::from_ctx(self.task_ctx).filter(|lw| lw.self_url == url);
+        let plan = match local_worker {
+            Some(_) => MaybeEncoded::Decoded(specialized),
+            None => MaybeEncoded::Encoded(encode_execution_plan(specialized, self.task_ctx)?),
+        };
+
         let set_plan_request = SetPlanRequest {
             task_key,
             task_count: self.task_count,
-            plan: MaybeEncoded::Decoded(specialized),
+            plan,
             work_unit_feed_declarations,
             target_worker_url: url.clone(),
             query_start_time_ns: self.metrics.instantiation_time,
@@ -188,14 +198,12 @@ impl<'a> StageCoordinator<'a> {
         let task_ctx = Arc::clone(self.task_ctx);
 
         self.join_set.lock().unwrap().spawn(async move {
-            let start = Instant::now();
-
-            let mut client = match LocalWorkerContext::from_ctx(&task_ctx) {
-                Some(lw) if lw.self_url == url => {
+            let mut client = match local_worker {
+                Some(lw) => {
                     metrics.local_coordinator_channels.add(1);
                     Ok(lw.to_worker_channel())
                 }
-                _ => {
+                None => {
                     metrics.remote_coordinator_channels.add(1);
                     let ch_resolver = get_distributed_channel_resolver(task_ctx.as_ref());
                     ch_resolver.get_worker_client_for_url(&url).await

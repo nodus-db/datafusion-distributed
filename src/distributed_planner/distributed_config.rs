@@ -47,6 +47,16 @@ extensions_options! {
         /// If set to 0, this value is the number of workers returned by the provided `WorkerResolver`.
         /// It defaults to 0.
         pub max_tasks_per_stage: usize, default = 0
+        /// Upper bound on the number of network boundaries one statement's distributed plan may
+        /// inject (each becomes a stage; boundaries between single-task stages that are later
+        /// elided count too, so this is at least the stages that survive). A plan that needs
+        /// more is refused at planning, before the stage past the limit is built, with
+        /// `ResourcesExhausted` whose message starts with `plan_stage_limit_exceeded`. With the
+        /// dynamic planner the stages below the limit were already sent to workers when the
+        /// refusal comes. It bounds the plan size and so the task entries one statement can
+        /// hold on a worker (see `Worker::with_max_task_entries`).
+        /// Set to 0 (the default) for no limit.
+        pub max_stages_per_statement: usize, default = 0
         /// Enable the PartialReduce optimization, which inserts an extra aggregation pass
         /// above hash RepartitionExec before network shuffles to reduce shuffle data size.
         /// Disabled by default because its effectiveness is workload-dependent: it helps when
@@ -59,6 +69,22 @@ extensions_options! {
         /// budget will still be admitted (otherwise we would livelock), so the actual peak per
         /// connection is `worker_connection_buffer_budget_bytes + max_message_size`.
         pub worker_connection_buffer_budget_bytes: usize, default = 64 * 1024 * 1024
+        /// Upper bound, in bytes of data, of one batch a worker sends over a network boundary.
+        /// A larger batch is split by rows into slices that fit (exact slice bytes, before the
+        /// Flight encoder). A single row larger than the bound cannot be split: it is sent as one
+        /// message if the worker's memory pool can reserve its bytes (it is reserved while queued
+        /// and released when sent), and the producer fails its stream with `ResourcesExhausted`
+        /// only if the pool cannot. Without such a row, the exchange memory of a connection is
+        /// bounded by `worker_connection_buffer_budget_bytes + max_message_bytes` on the consumer,
+        /// and by three messages per served partition on the producer (two queued, one in flight);
+        /// a row above the bound counts at its own size in place of `max_message_bytes`.
+        /// A consumer reserves the batch it decodes, at its raw size, in its task's pool until it
+        /// pulls the next one (the queue holds the encoded message, which is smaller when the
+        /// data compresses); a pool that cannot reserve it ends the stream with
+        /// `ResourcesExhausted`. Only messages that cross a gRPC hop are bounded or reserved: a
+        /// stage routed to the coordinator's own worker is read in process.
+        /// Set to 0 (the default) to send batches as they come.
+        pub max_message_bytes: usize, default = 0
         /// Calculates the task count of the different stages at execution time, based on runtime
         /// information collected by sampling at the head of the stages.
         ///

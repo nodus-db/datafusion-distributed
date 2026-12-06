@@ -1,5 +1,5 @@
 use crate::ExecuteTaskRequest;
-use crate::worker::worker_service::Worker;
+use crate::worker::worker_service::{TaskEntryGuard, Worker};
 use datafusion::common::exec_datafusion_err;
 use datafusion::common::{Result, exec_err};
 use datafusion::error::DataFusionError;
@@ -20,14 +20,19 @@ impl Worker {
         &self,
         request: ExecuteTaskRequest,
     ) -> Result<(Vec<SendableRecordBatchStream>, Arc<TaskContext>)> {
-        let entry = self
-            .task_data_entries
-            .get_with(request.task_key, async { Default::default() })
-            .await;
+        // The reader can go away or time out before the plan is set (its query failed or was
+        // cancelled); the guard then removes the entry it was waiting on.
+        let entry = TaskEntryGuard::get(
+            &self.task_data_entries,
+            &self.task_entry_budget,
+            request.task_key,
+        )
+        .await?;
 
         // Other request is responsible for writing the plan that belongs to this TaskKey, so
         // we'll resolve immediately if it was already there, or wait until it's ready.
         let task_data = entry
+            .entry
             .read(Duration::from_secs(WAIT_PLAN_TIMEOUT_SECS))
             .await
             .map_err(|e| exec_datafusion_err!("Worker::execute_task timed-out while waiting for the plan to be set by the coordinator. ({e})"))?

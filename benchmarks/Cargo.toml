@@ -23,8 +23,9 @@ env_logger = "0.11.8"
 futures = "0.3.31"
 arrow = { version = "60", features = ["test_utils"] }
 tonic = { version = "0.14.1", features = ["transport"] }
-tpchgen = { git = "https://github.com/clflushopt/tpchgen-rs", rev = "f42708c32e7fd816b8ad8d2a880c1802a71b669f" }
-tpchgen-arrow = { git = "https://github.com/clflushopt/tpchgen-rs", rev = "f42708c32e7fd816b8ad8d2a880c1802a71b669f" }
+# 1326576 (tpchgen 3.0.0, "Upgrade to arrow 60.0.0"): the first rev on arrow 60; f42708c was on 59.
+tpchgen = { git = "https://github.com/clflushopt/tpchgen-rs", rev = "1326576e5070b705f9d0f9e364435b9697b9cef9" }
+tpchgen-arrow = { git = "https://github.com/clflushopt/tpchgen-rs", rev = "1326576e5070b705f9d0f9e364435b9697b9cef9" }
 reqwest = "0.12"
 zip = "6.0"
 sketches-ddsketch = "0.3"

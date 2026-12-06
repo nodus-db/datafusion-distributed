@@ -1,5 +1,6 @@
 use arrow_flight::FlightData;
 use datafusion::arrow::array::RecordBatch;
+use datafusion::common::DataFusionError;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use futures::{Stream, StreamExt};
@@ -11,10 +12,20 @@ use tokio_stream::wrappers::ReceiverStream;
 ///
 /// Uses a bounded channel with send timeout to detect when the client has stopped consuming
 /// (e.g., due to disconnect), allowing for prompt cleanup of resources.
+///
+/// Every message is reserved in `pool` while it is queued. A message of at most
+/// `max_message_bytes` (`0` disables the check) is reserved unchecked: the exchange's own bound,
+/// a share of the statement's budget, covers those. A larger message is a row the producer could
+/// not split, or a slice whose IPC framing takes it just over the bound (the size counted here
+/// is the encoded message, the bound is data bytes); it is reserved with `try_grow`, and if the
+/// pool cannot hold it the stream yields `exhausted(ResourcesExhausted)` and that producer
+/// ends, so the messages above the bound in flight never exceed what the pool can reserve.
 pub(crate) fn spawn_select_all<T, El, Err>(
     inner: Vec<T>,
     pool: Arc<dyn MemoryPool>,
     queue_size: usize,
+    max_message_bytes: usize,
+    exhausted: impl Fn(DataFusionError) -> Err + Send + Sync + 'static,
 ) -> impl Stream<Item = Result<El, Err>>
 where
     T: Stream<Item = Result<El, Err>> + Send + Unpin + 'static,
@@ -22,6 +33,7 @@ where
     Err: Send + 'static,
 {
     let reservation = Arc::new(MemoryConsumer::new("NetworkBoundary").register(&pool));
+    let exhausted = Arc::new(exhausted);
 
     let mut tasks = Vec::with_capacity(inner.len());
     let mut in_rxs = Vec::with_capacity(inner.len());
@@ -29,6 +41,7 @@ where
         let (in_tx, in_rx) = tokio::sync::mpsc::channel(queue_size);
         in_rxs.push(ReceiverStream::new(in_rx));
         let reservation = Arc::clone(&reservation);
+        let exhausted = Arc::clone(&exhausted);
 
         tasks.push(SpawnedTask::spawn(async move {
             loop {
@@ -42,7 +55,25 @@ where
                 let Some(msg) = msg else { return };
 
                 if let Ok(msg) = &msg {
-                    reservation.grow(msg.get_memory_size());
+                    let size = msg.get_memory_size();
+                    if max_message_bytes != 0 && size > max_message_bytes {
+                        // A message above the bound is a row `max_message_bytes` could not split
+                        // (or a slice and its framing): it is admitted only if the pool can
+                        // reserve it, and otherwise ends the stream with a typed
+                        // `ResourcesExhausted`.
+                        if let Result::Err(error) = reservation.try_grow(size) {
+                            let error = DataFusionError::ResourcesExhausted(format!(
+                                "an exchange message of {size} bytes is above this exchange's \
+                                 {max_message_bytes} byte message bound (a row that cannot be \
+                                 split, or a slice with its framing) and the memory pool cannot \
+                                 reserve it: {error}"
+                            ));
+                            let _ = in_tx.send(Result::Err(exhausted(error))).await;
+                            return;
+                        }
+                    } else {
+                        reservation.grow(size);
+                    }
                 }
 
                 if in_tx.send(msg).await.is_err() {
@@ -97,6 +128,8 @@ mod tests {
             ],
             Arc::clone(&pool),
             5,
+            0,
+            |error| error.to_string(),
         );
         tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
         let reserved = pool.reserved();
@@ -130,6 +163,8 @@ mod tests {
             ])],
             Arc::clone(&pool),
             1,
+            0,
+            |error| error.to_string(),
         );
         // First two messages are buffered (1+2)
         tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;

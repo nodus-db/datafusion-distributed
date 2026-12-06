@@ -13,7 +13,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{HashMap, JoinType, Result, plan_err};
+use datafusion::common::{DataFusionError, HashMap, JoinType, Result, plan_err};
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
@@ -172,6 +172,11 @@ pub(crate) struct InjectNetworkBoundaryContext<'a> {
     stage_id: &'a AtomicUsize,
 }
 
+/// The reason a statement's plan is refused for having more network boundaries than
+/// `max_stages_per_statement`: the message of the `ResourcesExhausted` error starts with it, then
+/// `: stage=<id> limit=<n>`. A stable token for callers to match on.
+pub const PLAN_STAGE_LIMIT_EXCEEDED: &str = "plan_stage_limit_exceeded";
+
 impl<'a> InjectNetworkBoundaryContext<'a> {
     pub(crate) fn max_tasks(&self) -> Result<usize> {
         Ok(match self.d_cfg.max_tasks_per_stage {
@@ -212,8 +217,19 @@ impl<'a> InjectNetworkBoundaryContext<'a> {
         Ok(task_count)
     }
 
-    fn fetch_add_stage_id(&self) -> usize {
-        self.stage_id.fetch_add(1, Ordering::Acquire)
+    /// The next stage id (1, 2, ...). A plan with a boundary above `max_stages_per_statement` is
+    /// refused here, before that stage is built. With the static planner no task has been placed
+    /// yet; with the dynamic planner the stages below the limit were already sent to workers as
+    /// they were built, and their entries leave with the coordinator's stream.
+    fn fetch_add_stage_id(&self) -> Result<usize> {
+        let id = self.stage_id.fetch_add(1, Ordering::Acquire);
+        let limit = self.d_cfg.max_stages_per_statement;
+        if limit != 0 && id > limit {
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "{PLAN_STAGE_LIMIT_EXCEEDED}: stage={id} limit={limit}"
+            )));
+        }
+        Ok(id)
     }
 }
 
@@ -326,7 +342,7 @@ async fn _inject_network_boundaries(
     {
         let input_stage = LocalStage {
             query_id: nb_ctx.query_id,
-            num: nb_ctx.fetch_add_stage_id(),
+            num: nb_ctx.fetch_add_stage_id()?,
             plan: nb_ctx.plan_with_task_count(plan, task_count),
             tasks: task_count.as_usize(),
             metrics_set: Default::default(),
@@ -345,7 +361,7 @@ async fn _inject_network_boundaries(
     else if let Some(_b_exec) = plan.downcast_ref::<BroadcastExec>() {
         let input_stage = LocalStage {
             query_id: nb_ctx.query_id,
-            num: nb_ctx.fetch_add_stage_id(),
+            num: nb_ctx.fetch_add_stage_id()?,
             plan: nb_ctx.plan_with_task_count(plan, task_count),
             tasks: task_count.as_usize(),
             metrics_set: Default::default(),
@@ -367,7 +383,7 @@ async fn _inject_network_boundaries(
     {
         let input_stage = LocalStage {
             query_id: nb_ctx.query_id,
-            num: nb_ctx.fetch_add_stage_id(),
+            num: nb_ctx.fetch_add_stage_id()?,
             plan: nb_ctx.plan_with_task_count(plan, task_count),
             tasks: task_count.as_usize(),
             metrics_set: Default::default(),
@@ -1341,6 +1357,50 @@ mod tests {
             .input()
             .downcast_ref::<BroadcastExec>()?;
         Some(Ok(DesiredTaskCountEventResponse::maximum(1)))
+    }
+
+    /// The first `asks` stage ids a plan asks for under a stage limit, or the refusal that ends them.
+    fn ask_stage_ids(limit: usize, asks: usize) -> Result<Vec<usize>> {
+        let session_config = SessionConfig::new();
+        let d_cfg = DistributedConfig {
+            max_stages_per_statement: limit,
+            ..Default::default()
+        };
+        let ctx = InjectNetworkBoundaryContext {
+            cfg: &session_config,
+            d_cfg: &d_cfg,
+            worker_resolver: WorkerResolverExtension::from_session_config(&session_config),
+            task_counts: &Mutex::new(HashMap::new()),
+            query_id: Uuid::new_v4(),
+            stage_id: &AtomicUsize::new(1),
+            nb_builder: &CardinalityBasedNetworkBoundaryBuilder,
+        };
+        (0..asks).map(|_| ctx.fetch_add_stage_id()).collect()
+    }
+
+    /// MF-F3 stage limit (reads no table): the stage that passes `max_stages_per_statement` is
+    /// refused with the typed reason before it is built, a plan within the limit is not, and the
+    /// limit 0 refuses none. `_inject_network_boundaries` asks this method for every stage id and
+    /// propagates its error.
+    #[test]
+    fn the_stage_limit_refuses_the_stage_that_passes_it() {
+        assert_eq!(
+            ask_stage_ids(0, 100).unwrap(),
+            (1..=100).collect::<Vec<_>>()
+        );
+        assert_eq!(ask_stage_ids(3, 3).unwrap(), vec![1, 2, 3]);
+        assert_eq!(PLAN_STAGE_LIMIT_EXCEEDED, "plan_stage_limit_exceeded");
+        match ask_stage_ids(3, 4) {
+            Err(DataFusionError::ResourcesExhausted(reason)) => {
+                assert_eq!(
+                    reason,
+                    format!("{PLAN_STAGE_LIMIT_EXCEEDED}: stage=4 limit=3")
+                );
+            }
+            other => {
+                panic!("the stage past the limit is not refused with the typed reason: {other:?}")
+            }
+        }
     }
 
     async fn annotate_test_plan(test_plan_builder: TestPlanBuilder, query: &str) -> String {

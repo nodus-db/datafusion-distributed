@@ -1,5 +1,6 @@
 use crate::common::OnceLockResult;
 use crate::common::now_ns;
+use crate::worker::task_budget::ByteReservation;
 use crate::{MaxLatencyMetric, ProducerHead, TaskMetrics};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
@@ -26,6 +27,13 @@ pub struct TaskData {
     /// associated to a specific node, they are global to the task, like the time at which the plan
     /// was fed by the coordinator to the worker.
     pub(super) task_data_metrics: Arc<TaskDataMetrics>,
+    /// The bytes charged for this task's plan in the worker's ledgers and memory pool, given back
+    /// when the last clone of this `TaskData` is dropped. An executing partition stream holds the
+    /// plan, not this: the charge ends with the data, not with the last stream.
+    ///
+    /// Held for its `Drop` and never read, so it is exempt from the dead-code lint.
+    #[allow(dead_code)]
+    pub(super) reservation: Option<Arc<ByteReservation>>,
 }
 
 pub(crate) const PLAN_ADDED_AT_METRIC: &str = "plan_added_at";

@@ -9,6 +9,7 @@ pub(crate) use channel_resolver::set_distributed_channel_resolver;
 
 pub use channel_resolver::{ChannelResolver, get_distributed_channel_resolver};
 pub use in_process::LocalWorkerContext;
+pub(crate) use in_process::LocalWorkerRef;
 pub use worker_channel::{
     CoordinatorToWorkerMsg, ExecuteTaskRequest, GetWorkerInfoRequest, GetWorkerInfoResponse,
     LoadInfo, SetPlanRequest, TaskKey, TaskMetrics, WorkUnitBatch, WorkUnitFeedDeclaration,

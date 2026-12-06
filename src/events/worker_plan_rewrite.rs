@@ -14,8 +14,10 @@ pub struct WorkerPlanRewriteEvent<'a> {
 
 /// The worker-local plan produced by a [`WorkerPlanRewriteHandler`].
 pub struct WorkerPlanRewriteEventResponse {
-    /// The original or transformed plan. If transformed, the plan needs to maintain the same
-    /// topology.
+    /// The original or transformed plan. A transformed plan may add nodes, but must keep every
+    /// node it received, in the same pre-order, and add none above a received RepartitionExec or
+    /// BroadcastExec root: the worker ships the metrics of the received nodes only, and ships none
+    /// when the added nodes cannot be told apart from them by name or sit above that head.
     pub plan: Arc<dyn ExecutionPlan>,
 }
 

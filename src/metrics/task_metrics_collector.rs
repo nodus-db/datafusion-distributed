@@ -37,8 +37,15 @@ mod tests {
         count_plan_nodes_up_to_network_boundary, get_stages_and_task_keys,
     };
     use crate::test_utils::session_context::register_temp_parquet_table;
-    use crate::{DistributedExt, SessionStateBuilderExt};
+    use crate::{
+        DistributedExt, DistributedMetricsFormat, SessionStateBuilderExt, WorkerPlanRewriteEvent,
+        WorkerPlanRewriteEventResponse, WorkerQueryContext, rewrite_distributed_plan_with_metrics,
+    };
+    use datafusion::execution::SessionState;
     use datafusion::execution::{SessionStateBuilder, context::SessionContext};
+    use datafusion::physical_plan::coop::CooperativeExec;
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
     use datafusion::prelude::SessionConfig;
     use datafusion::{
         arrow::datatypes::{DataType, Field, Schema},
@@ -50,6 +57,10 @@ mod tests {
     /// - table1 (id: int, name: string)
     /// - table2 (id: int, name: string, phone: string, balance: float64)
     async fn make_test_ctx() -> SessionContext {
+        make_test_ctx_with(InMemoryChannelResolver::default()).await
+    }
+
+    async fn make_test_ctx_with(channel_resolver: InMemoryChannelResolver) -> SessionContext {
         // Create distributed session state with in-memory channel resolver
         let config = SessionConfig::new().with_target_partitions(2);
 
@@ -57,7 +68,7 @@ mod tests {
             .with_default_features()
             .with_config(config)
             .with_distributed_worker_resolver(InMemoryWorkerResolver::new(10))
-            .with_distributed_channel_resolver(InMemoryChannelResolver::default())
+            .with_distributed_channel_resolver(channel_resolver)
             .with_distributed_planner()
             .with_distributed_desired_task_count_handler(2)
             .with_distributed_metrics_collection(true)
@@ -253,6 +264,109 @@ mod tests {
     #[tokio::test]
     async fn test_metrics_collection_e2e_4() {
         run_metrics_collection_e2e_test("SELECT distinct company from table2").await;
+    }
+
+    /// A worker plan-rewrite handler may add a node the coordinator's stage plan never has (the
+    /// engine wraps each stage in a `SpillExec`). The coordinator assigns node metrics by pre-order
+    /// position, so the worker must ship exactly one set per coordinator node, and the scan's set
+    /// must land on the scan.
+    #[tokio::test]
+    async fn test_metrics_stay_on_their_nodes_when_a_worker_rewrite_adds_a_node() {
+        // Adds a pass-through node at the stage root, under a RepartitionExec head as the engine's
+        // spill wrap does.
+        async fn build_worker_session(ctx: WorkerQueryContext) -> Result<SessionState> {
+            Ok(ctx
+                .builder
+                .with_distributed_worker_plan_rewrite_handler(
+                    |ev: WorkerPlanRewriteEvent<'_>| -> Result<WorkerPlanRewriteEventResponse> {
+                        let plan = ev.plan;
+                        let plan: Arc<dyn ExecutionPlan> = match plan
+                            .downcast_ref::<RepartitionExec>()
+                        {
+                            Some(head) => {
+                                let wrapped =
+                                    Arc::new(CooperativeExec::new(Arc::clone(head.input())));
+                                Arc::clone(&plan).replace_children(
+                                    vec![wrapped],
+                                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                                )?
+                            }
+                            None => Arc::new(CooperativeExec::new(plan)),
+                        };
+                        Ok(WorkerPlanRewriteEventResponse::new(plan))
+                    },
+                )
+                .build())
+        }
+        let ctx = make_test_ctx_with(InMemoryChannelResolver::from_session_builder(
+            build_worker_session,
+        ))
+        .await;
+        let sql = "SELECT id, COUNT(*) as count FROM table1 WHERE id > 1 GROUP BY id ORDER BY id LIMIT 10";
+        let plan = ctx
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        execute_plan(plan.clone(), &ctx).await;
+
+        let dist_exec = plan
+            .downcast_ref::<DistributedExec>()
+            .expect("expected DistributedExec");
+        let (stages, expected_task_keys) = get_stages_and_task_keys(dist_exec);
+        assert!(expected_task_keys.len() > 1, "the plan was not distributed");
+        dist_exec.wait_for_metrics().await;
+        let metrics_store = dist_exec.metrics_store.as_ref().unwrap();
+        for expected_task_key in &expected_task_keys {
+            let actual_metrics = metrics_store.get(expected_task_key).unwrap();
+            let stage_plan = stages
+                .get(&expected_task_key.stage_id)
+                .unwrap()
+                .local_plan()
+                .unwrap();
+            assert_eq!(
+                actual_metrics.pre_order_plan_metrics.len(),
+                count_plan_nodes_up_to_network_boundary(stage_plan),
+                "one metrics set per coordinator node for {expected_task_key:?}"
+            );
+        }
+
+        let rewritten = rewrite_distributed_plan_with_metrics(
+            Arc::clone(&plan),
+            DistributedMetricsFormat::Aggregated,
+        )
+        .await
+        .unwrap();
+        // The planner wraps the file scan in a `DistributedLeafExec` (a leaf: `children()` is empty
+        // and `name()` is "DistributedLeafExec"), so a plain `DataSourceExec` is never a node of
+        // the plan. The leaf carries the scan's metrics, and the test asserts that what it wraps
+        // is a `DataSourceExec`.
+        let mut scans = 0;
+        rewritten
+            .apply(|node| {
+                // The leaf may sit under a `MetricsWrapperExec`; the metrics are the wrapper's.
+                let inner = node
+                    .downcast_ref::<crate::execution_plans::MetricsWrapperExec>()
+                    .map_or(node, |wrapper| wrapper.inner());
+                if let Some(leaf) = inner.downcast_ref::<crate::DistributedLeafExec>() {
+                    scans += 1;
+                    assert_eq!(
+                        leaf.original().name(),
+                        "DataSourceExec",
+                        "the leaf wraps the scan"
+                    );
+                    let metrics = node.metrics().unwrap_or_default();
+                    assert!(
+                        metrics.iter().any(|m| m.value().name() == "bytes_scanned"),
+                        "the scan carries another node's metrics: {metrics:?}"
+                    );
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert!(scans > 0, "no scan in the rewritten plan");
     }
 
     /// Tests whether metrics are preserved when a LIMIT causes early stream termination.

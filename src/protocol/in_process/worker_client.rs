@@ -1,10 +1,11 @@
+use crate::protocol::LocalWorkerRef;
 use crate::{
     CoordinatorToWorkerMsg, ExecuteTaskRequest, GetWorkerInfoRequest, GetWorkerInfoResponse,
     SetPlanRequest, Worker, WorkerChannel, WorkerToCoordinatorMsg,
 };
 use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
-use datafusion::common::Result;
+use datafusion::common::{Result, exec_datafusion_err};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr_common::metrics::ExecutionPlanMetricsSet;
 use futures::StreamExt;
@@ -14,14 +15,21 @@ use std::sync::Arc;
 
 /// [WorkerChannel] that proxies method invocations to a local [Worker] referenced as a field.
 pub(crate) struct InProcessWorkerClient {
-    local_worker: Worker,
+    local_worker: LocalWorkerRef,
 }
 
 impl InProcessWorkerClient {
-    /// Builds a new [InProcessWorkerClient] that will proxy request to the provided [Worker],
+    /// Builds a new [InProcessWorkerClient] that will proxy request to the referenced [Worker],
     /// avoiding any serde on the inputs or outputs.
-    pub(crate) fn new(local_worker: Worker) -> Self {
+    pub(crate) fn new(local_worker: LocalWorkerRef) -> Self {
         Self { local_worker }
+    }
+
+    /// The worker; a task whose worker is gone has no one to talk to.
+    fn worker(&self) -> Result<Worker> {
+        self.local_worker
+            .get()
+            .ok_or_else(|| exec_datafusion_err!("the local worker was dropped"))
     }
 }
 
@@ -35,7 +43,7 @@ impl WorkerChannel for InProcessWorkerClient {
         _metrics: ExecutionPlanMetricsSet,
         _task_ctx: &Arc<TaskContext>,
     ) -> Result<BoxStream<'static, Result<WorkerToCoordinatorMsg>>> {
-        self.local_worker
+        self.worker()?
             .coordinator_channel(headers, set_plan_request, c2w_stream.map(Ok).boxed())
             .await
     }
@@ -47,7 +55,7 @@ impl WorkerChannel for InProcessWorkerClient {
         _metrics: ExecutionPlanMetricsSet,
         _task_ctx: &Arc<TaskContext>,
     ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
-        let (result, _) = self.local_worker.execute_task(request).await?;
+        let (result, _) = self.worker()?.execute_task(request).await?;
         Ok(result.into_iter().map(|v| v.boxed()).collect())
     }
 
@@ -56,7 +64,7 @@ impl WorkerChannel for InProcessWorkerClient {
         _request: GetWorkerInfoRequest,
     ) -> Result<GetWorkerInfoResponse> {
         Ok(GetWorkerInfoResponse {
-            version: self.local_worker.version().to_string(),
+            version: self.worker()?.version().to_string(),
         })
     }
 }

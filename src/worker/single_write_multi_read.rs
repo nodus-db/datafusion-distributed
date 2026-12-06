@@ -1,4 +1,7 @@
+use crate::worker::task_budget::Charge;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -12,6 +15,10 @@ use tokio::sync::watch;
 pub struct SingleWriteMultiRead<T: Clone> {
     tx: watch::Sender<Option<T>>,
     rx: watch::Receiver<Option<T>>,
+    /// Requests holding this, counted by `TaskEntryGuard`.
+    holders: AtomicUsize,
+    /// What the worker's entry ledgers charged for this entry; taken out by the first to remove it.
+    charge: Mutex<Option<Charge>>,
 }
 
 impl<T: Clone> Default for SingleWriteMultiRead<T> {
@@ -42,7 +49,37 @@ impl std::error::Error for SingleWriteMultiReadError {}
 impl<T: Clone> SingleWriteMultiRead<T> {
     pub(crate) fn new() -> Self {
         let (tx, rx) = watch::channel(None);
-        Self { tx, rx }
+        Self {
+            tx,
+            rx,
+            holders: AtomicUsize::new(0),
+            charge: Mutex::new(None),
+        }
+    }
+
+    /// Counts one more holder.
+    pub(crate) fn hold(&self) {
+        self.holders.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Uncounts one holder, returning how many are left.
+    pub(crate) fn release(&self) -> usize {
+        self.holders.fetch_sub(1, Ordering::Relaxed) - 1
+    }
+
+    /// Records what the worker's entry ledgers charged for this entry.
+    pub(crate) fn set_charge(&self, charge: Charge) {
+        *self.lock_charge() = Some(charge);
+    }
+
+    /// Takes the charge out: `Some` for the first caller after [`Self::set_charge`], `None` for
+    /// every later one and for an entry never charged.
+    pub(crate) fn take_charge(&self) -> Option<Charge> {
+        self.lock_charge().take()
+    }
+
+    pub(crate) fn lock_charge(&self) -> MutexGuard<'_, Option<Charge>> {
+        self.charge.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Write the value. Only the first call is meaningful;
@@ -60,6 +97,18 @@ impl<T: Clone> SingleWriteMultiRead<T> {
             return Err(SingleWriteMultiReadError::AlreadyWritten);
         }
         Ok(())
+    }
+
+    /// Drops the written value, if any. A removed entry can stay referenced for a while (moka keeps
+    /// a removed value in its op logs until its next housekeeping pass), so the remover drops the
+    /// value itself instead of leaving it to whichever holder of the entry lets go last.
+    pub(crate) fn clear(&self) {
+        drop(self.tx.send_replace(None));
+    }
+
+    /// Whether a writer has placed a value.
+    pub(crate) fn is_set(&self) -> bool {
+        self.rx.borrow().is_some()
     }
 
     /// Reads the current value, if any, not waiting for it to be set by a writer.
