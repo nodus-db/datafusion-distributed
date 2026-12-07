@@ -351,15 +351,11 @@ impl ClosingQueue {
             Ok(Some(file)) => Ok(Slot::Spilled(file)),
             // A batch with no rows writes no file; it holds nothing worth refusing.
             Ok(None) => Ok(Slot::Mem(batch, 0)),
-            Err(spill_err)
-                if matches!(
-                    spill_err.find_root(),
-                    DataFusionError::ResourcesExhausted(_)
-                ) =>
-            {
+            // No disk to take it (disabled, or the temp directory limit reached, which the
+            // arrow writer reports as an IO error): the pool's refusal stands, typed as such.
+            Err(spill_err) => {
                 Err(pool_err.context(format!("the broadcast buffer could not spill: {spill_err}")))
             }
-            Err(spill_err) => Err(spill_err),
         }
     }
 
@@ -763,8 +759,7 @@ mod tests {
     fn spill_files(broadcast: &BroadcastExec) -> usize {
         broadcast
             .metrics()
-            .and_then(|m| m.sum_by_name("spill_count"))
-            .map(|v| v.as_usize())
+            .and_then(|m| m.spill_count())
             .unwrap_or(0)
     }
 
