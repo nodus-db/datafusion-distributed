@@ -1,17 +1,21 @@
 use crate::common::{OnceLockResult, require_one_child};
 use crossbeam_queue::SegQueue;
+use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result};
-use datafusion::execution::memory_pool::MemoryConsumer;
-use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::{SendableRecordBatchStream, SpillFile, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet, SpillMetrics};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, internal_err,
+    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, SpillManager,
+    internal_err,
 };
 use futures::{Stream, StreamExt};
+use std::collections::VecDeque;
 use std::fmt::Formatter;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -69,12 +73,26 @@ use tokio_stream::wrappers::WatchStream;
 /// the operator below the [BroadCastExec] and populates each cache index with the respective
 /// partition. Subsequent consumer tasks, rather than executing the same partitions, read the
 /// data from the cache for each partition.
+///
+/// # Memory
+///
+/// Every consumer reads every batch, so a batch stays in the queue until the slowest live
+/// consumer has read it, and a late consumer replays from the first batch. The queue is bounded by
+/// the task's memory pool: a batch is held in memory only while the pool grants its bytes (one
+/// reservation per input partition, grown per batch and shrunk as the slowest consumer moves
+/// past), and a batch the pool refuses is written to one spill file (`SpillManager`) that every
+/// consumer reads back. Nothing is dropped or reordered; the consumers see the same batches as
+/// without the bound. Only when the batch can be neither held nor spilled (the disk manager is
+/// disabled, or the temp directory limit is reached) does every consumer end with
+/// `ResourcesExhausted` after the batches already queued. The spill is counted in this operator's
+/// `spill_count` / `spilled_bytes` / `spilled_rows` metrics.
 #[derive(Debug)]
 pub struct BroadcastExec {
     input: Arc<dyn ExecutionPlan>,
     consumer_task_count: usize,
     properties: Arc<PlanProperties>,
     queues: Vec<OnceLockResult<StreamAndTask>>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 type StreamAndTask = (SegQueue<SendableRecordBatchStream>, Arc<SpawnedTask<()>>);
@@ -96,6 +114,7 @@ impl BroadcastExec {
             consumer_task_count,
             properties: Arc::new(properties),
             queues,
+            metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 
@@ -165,45 +184,45 @@ impl ExecutionPlan for BroadcastExec {
         let input = Arc::clone(&self.input);
 
         let queue_or_err = self.queues[real_partition].get_or_init(|| {
-            let queue = BroadcastQueue::new();
+            let pool = Arc::clone(context.memory_pool());
+            // One reservation per input partition; `can_spill` because a refused batch goes to
+            // disk instead of failing, which is what a fair-share pool needs to be told.
+            let reservation = MemoryConsumer::new(format!("BroadcastExec[{real_partition}]"))
+                .with_can_spill(true)
+                .register(&pool);
+            let spill = SpillManager::new(
+                context.runtime_env(),
+                SpillMetrics::new(&self.metrics, real_partition),
+                self.schema(),
+            );
+            let queue = Arc::new(BroadcastQueue::new(reservation, self.consumer_task_count));
             let consumers = SegQueue::new();
-            for _ in 0..self.consumer_task_count {
+            for id in 0..self.consumer_task_count {
                 consumers.push(Box::pin(RecordBatchStreamAdapter::new(
                     self.schema(),
-                    queue.new_consumer().map(|msg| match msg {
-                        Ok((batch, _reservation)) => Ok(batch),
-                        Err(e) => Err(DataFusionError::Shared(e)),
-                    }),
+                    queue.new_consumer(id, spill.clone()),
                 )) as SendableRecordBatchStream);
             }
 
-            let pool = Arc::clone(context.memory_pool());
             let mut stream = input.execute(real_partition, context).map_err(Arc::new)?;
             let task = SpawnedTask::spawn(async move {
-                let mem_consumer = MemoryConsumer::new(format!("BroadcastExec[{real_partition}]"));
-
+                // Dropped with the task: closes the queue for consumers.
+                let queue = queue.closing();
                 while let Some(msg) = stream.next().await {
-                    match msg {
-                        Ok(record_batch) => {
-                            let reservation = mem_consumer.clone_with_new_id().register(&pool);
-                            // `try_grow`, never `grow`: the queue retains every batch until its
-                            // consumers drop, so an infallible grow would let the build side
-                            // exceed the pool. Refuse cleanly with ResourcesExhausted instead; every
-                            // consumer (including late replays) sees the batches already queued,
-                            // then the error. No data is silently cut.
-                            if let Err(err) =
-                                reservation.try_grow(record_batch.get_array_memory_size())
-                            {
-                                queue.push(Err(Arc::new(err)));
+                    let slot = match msg {
+                        Ok(batch) => match queue.hold_or_spill(batch, &spill) {
+                            Ok(slot) => slot,
+                            Err(err) => {
+                                queue.push(Slot::Err(Arc::new(err)));
                                 break;
                             }
-                            queue.push(Ok((record_batch, Arc::new(reservation))));
-                        }
+                        },
                         Err(err) => {
-                            queue.push(Err(Arc::new(err)));
+                            queue.push(Slot::Err(Arc::new(err)));
                             break;
                         }
-                    }
+                    };
+                    queue.push(slot);
                 }
             });
 
@@ -227,6 +246,10 @@ impl ExecutionPlan for BroadcastExec {
     fn schema(&self) -> SchemaRef {
         self.input.schema()
     }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -235,73 +258,202 @@ struct BroadcastState {
     closed: bool,
 }
 
-#[derive(Debug)]
-struct BroadcastQueue<T: Clone> {
-    entries: Arc<Mutex<Vec<T>>>,
+/// One queued item. Cloning is cheap: a `RecordBatch` is a handful of `Arc`s.
+#[derive(Clone)]
+enum Slot {
+    /// Held in memory; the byte count is what the queue's reservation grew by.
+    Mem(RecordBatch, usize),
+    /// Written to its own spill file; the file is removed when the last clone is dropped.
+    Spilled(Arc<dyn SpillFile>),
+    /// The input failed or the batch could be neither held nor spilled.
+    Err(Arc<DataFusionError>),
+}
+
+struct QueueInner {
+    slots: VecDeque<Slot>,
+    /// Index of `slots[0]` in the whole sequence.
+    base: usize,
+    /// Next index each consumer reads; `usize::MAX` once the consumer is dropped.
+    positions: Vec<usize>,
+    reservation: MemoryReservation,
+}
+
+impl QueueInner {
+    /// Drops every slot all live consumers are past and gives its bytes back to the pool.
+    fn release_read(&mut self) {
+        let low = self.positions.iter().copied().min().unwrap_or(usize::MAX);
+        while self.base < low {
+            match self.slots.pop_front() {
+                Some(Slot::Mem(_, bytes)) => self.reservation.shrink(bytes),
+                Some(_) => {}
+                None => break,
+            }
+            self.base += 1;
+        }
+    }
+}
+
+struct BroadcastQueue {
+    inner: Arc<Mutex<QueueInner>>,
     notify: tokio::sync::watch::Sender<BroadcastState>,
 }
 
-impl<T: Clone> BroadcastQueue<T> {
-    fn new() -> Self {
+impl BroadcastQueue {
+    fn new(reservation: MemoryReservation, consumers: usize) -> Self {
         let (notify, _rx) = tokio::sync::watch::channel(BroadcastState {
             len: 0,
             closed: false,
         });
         Self {
-            entries: Arc::new(Mutex::new(vec![])),
+            inner: Arc::new(Mutex::new(QueueInner {
+                slots: VecDeque::new(),
+                base: 0,
+                positions: vec![0; consumers],
+                reservation,
+            })),
             notify,
         }
     }
 
-    fn new_consumer(&self) -> BroadcastConsumer<T> {
+    fn new_consumer(&self, id: usize, spill: SpillManager) -> BroadcastConsumer {
         let rx = self.notify.subscribe();
         let state = *rx.borrow();
         BroadcastConsumer {
+            id,
             index: 0,
-            entries: Arc::clone(&self.entries),
+            inner: Arc::clone(&self.inner),
             notify: WatchStream::new(rx),
             state,
+            spill,
+            reading: None,
         }
     }
 
-    fn push(&self, entry: T) {
-        let len = {
-            let mut entries = self.entries.lock().unwrap();
-            entries.push(entry);
-            entries.len()
-        };
-        let mut state = *self.notify.borrow();
-        state.len = len;
-        let _ = self.notify.send(state);
+    /// Hands the queue to the producer: it is closed when the producer drops it.
+    fn closing(self: Arc<Self>) -> ClosingQueue {
+        ClosingQueue(self)
     }
 }
 
-impl<T: Clone> Drop for BroadcastQueue<T> {
+/// The producer's end of the queue; dropping it closes the queue.
+struct ClosingQueue(Arc<BroadcastQueue>);
+
+impl ClosingQueue {
+    /// Holds `batch` in memory if the pool grants its bytes, otherwise spills it. An error means
+    /// it was neither: the pool refused and the batch could not go to disk.
+    fn hold_or_spill(&self, batch: RecordBatch, spill: &SpillManager) -> Result<Slot> {
+        let bytes = batch.get_array_memory_size();
+        let grown = self.0.inner.lock().unwrap().reservation.try_grow(bytes);
+        let Err(pool_err) = grown else {
+            return Ok(Slot::Mem(batch, bytes));
+        };
+        match spill.spill_record_batch_and_finish(&[batch.clone()], "BroadcastExec") {
+            Ok(Some(file)) => Ok(Slot::Spilled(file)),
+            // A batch with no rows writes no file; it holds nothing worth refusing.
+            Ok(None) => Ok(Slot::Mem(batch, 0)),
+            Err(spill_err)
+                if matches!(
+                    spill_err.find_root(),
+                    DataFusionError::ResourcesExhausted(_)
+                ) =>
+            {
+                Err(pool_err.context(format!("the broadcast buffer could not spill: {spill_err}")))
+            }
+            Err(spill_err) => Err(spill_err),
+        }
+    }
+
+    fn push(&self, slot: Slot) {
+        let len = {
+            let mut inner = self.0.inner.lock().unwrap();
+            inner.slots.push_back(slot);
+            inner.base + inner.slots.len()
+        };
+        let mut state = *self.0.notify.borrow();
+        state.len = len;
+        let _ = self.0.notify.send(state);
+    }
+}
+
+impl Drop for ClosingQueue {
     fn drop(&mut self) {
-        let mut state = *self.notify.borrow();
+        let mut state = *self.0.notify.borrow();
         state.closed = true;
-        let _ = self.notify.send(state);
+        let _ = self.0.notify.send(state);
     }
 }
 
 /// A consumer stream that reads from the broadcast queue.
-struct BroadcastConsumer<T> {
+struct BroadcastConsumer {
+    id: usize,
     index: usize,
-    entries: Arc<Mutex<Vec<T>>>,
+    inner: Arc<Mutex<QueueInner>>,
     notify: WatchStream<BroadcastState>,
     state: BroadcastState,
+    spill: SpillManager,
+    /// The spill file being read for slot `index`; a spill file holds exactly one batch.
+    reading: Option<SendableRecordBatchStream>,
 }
 
-impl<T: Clone> Stream for BroadcastConsumer<T> {
-    type Item = T;
+impl BroadcastConsumer {
+    /// Moves past the slot at `index` and releases what every consumer is now past.
+    fn advance(&mut self) {
+        self.index += 1;
+        let mut inner = self.inner.lock().unwrap();
+        inner.positions[self.id] = self.index;
+        inner.release_read();
+    }
+}
+
+impl Drop for BroadcastConsumer {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.positions[self.id] = usize::MAX;
+        inner.release_read();
+    }
+}
+
+impl Stream for BroadcastConsumer {
+    type Item = Result<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
+            if let Some(file) = self.reading.as_mut() {
+                let batch = match file.poll_next_unpin(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Some(batch)) => batch,
+                    Poll::Ready(None) => internal_err!("a broadcast spill file ended empty"),
+                };
+                self.reading = None;
+                self.advance();
+                return Poll::Ready(Some(batch));
+            }
+
             if self.index < self.state.len {
-                let entry = self.entries.lock().unwrap().get(self.index).cloned();
-                if let Some(v) = entry {
-                    self.index += 1;
-                    return Poll::Ready(Some(v));
+                let slot = {
+                    let inner = self.inner.lock().unwrap();
+                    inner.slots.get(self.index - inner.base).cloned()
+                };
+                match slot {
+                    Some(Slot::Mem(batch, _)) => {
+                        self.advance();
+                        return Poll::Ready(Some(Ok(batch)));
+                    }
+                    Some(Slot::Err(err)) => {
+                        self.advance();
+                        return Poll::Ready(Some(Err(DataFusionError::Shared(err))));
+                    }
+                    Some(Slot::Spilled(file)) => {
+                        match self.spill.read_spill_as_stream_unbuffered(file, None) {
+                            Ok(stream) => self.reading = Some(stream),
+                            Err(err) => {
+                                self.advance();
+                                return Poll::Ready(Some(Err(err)));
+                            }
+                        }
+                        continue;
+                    }
+                    None => {}
                 }
             }
 
@@ -329,6 +481,9 @@ mod tests {
     use datafusion::arrow::array::Int32Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::execution::TaskContext;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::SessionConfig;
     use datafusion::prelude::SessionContext;
     use futures::StreamExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -574,53 +729,233 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn broadcast_exec_refuses_input_larger_than_the_pool() -> Result<()> {
-        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-        use datafusion::prelude::SessionConfig;
-
+    /// `n` batches of 1024 distinct `i32`s each, partition 0 of a mock input.
+    fn numbered_batches(n: usize) -> (Arc<Schema>, Vec<RecordBatch>) {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
-        let batch = |base: i32| -> Result<RecordBatch> {
-            Ok(RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![Arc::new(Int32Array::from_iter_values(base..base + 1024))],
-            )?)
-        };
-        let first = batch(0)?;
-        // The pool fits one batch but not two.
-        let limit = first.get_array_memory_size() * 3 / 2;
+        let batches = (0..n as i32)
+            .map(|i| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int32Array::from_iter_values(
+                        i * 1024..(i + 1) * 1024,
+                    ))],
+                )
+                .unwrap()
+            })
+            .collect();
+        (schema, batches)
+    }
+
+    fn values(batches: &[RecordBatch]) -> Vec<i32> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    fn spill_files(broadcast: &BroadcastExec) -> usize {
+        broadcast
+            .metrics()
+            .and_then(|m| m.sum_by_name("spill_count"))
+            .map(|v| v.as_usize())
+            .unwrap_or(0)
+    }
+
+    fn task_ctx_with(
+        limit: usize,
+        disk: datafusion::execution::disk_manager::DiskManagerBuilder,
+    ) -> Arc<TaskContext> {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(limit, 1.0)
+            .with_disk_manager_builder(disk)
+            .build_arc()
+            .unwrap();
+        SessionContext::new_with_config_rt(SessionConfig::new(), runtime).task_ctx()
+    }
+
+    /// The build side is eight times the pool. Both consumers (the second one starts after the
+    /// first has drained everything) receive every batch, in order, while the pool is never
+    /// over its limit and the excess went to spill files.
+    #[tokio::test]
+    async fn broadcast_exec_spills_what_the_pool_cannot_hold() -> Result<()> {
+        use datafusion::execution::disk_manager::DiskManagerBuilder;
+
+        let (schema, batches) = numbered_batches(16);
+        let expected = values(&batches);
+        let limit = batches[0].get_array_memory_size() * 2;
         let input = Arc::new(MockExec::new_partitioned(
-            vec![vec![Ok(first), batch(1024), batch(2048)]],
+            vec![batches.into_iter().map(Ok).collect()],
             Arc::clone(&schema),
         ));
         let broadcast = Arc::new(BroadcastExec::new(input, 2));
+        let task_ctx = task_ctx_with(limit, DiskManagerBuilder::default());
+        let pool = Arc::clone(task_ctx.memory_pool());
 
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_limit(limit, 1.0)
-            .build_arc()?;
-        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
-        let task_ctx = ctx.task_ctx();
-
-        // Both the first consumer and a late consumer end in ResourcesExhausted, after
-        // receiving only the batch that fitted (nothing is cut silently, nothing over-grown).
         for partition in [0, 1] {
             let mut stream = broadcast.execute(partition, task_ctx.clone())?;
-            let mut rows = 0;
-            let err = loop {
-                match stream.next().await {
-                    Some(Ok(b)) => rows += b.num_rows(),
-                    Some(Err(e)) => break e,
-                    None => panic!("broadcast over the pool limit must fail, not end cleanly"),
-                }
-            };
-            assert!(
-                matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
-                "expected ResourcesExhausted, got {err}"
-            );
-            assert_eq!(rows, 1024);
+            let mut got = vec![];
+            while let Some(batch) = stream.next().await {
+                assert!(pool.reserved() <= limit, "pool over its limit");
+                got.push(batch?);
+            }
+            assert_eq!(values(&got), expected, "consumer {partition}");
         }
-        assert!(task_ctx.memory_pool().reserved() <= limit);
+        assert!(
+            spill_files(&broadcast) >= 14,
+            "16 batches against a 2-batch pool must spill all but the first two, spilled {}",
+            spill_files(&broadcast)
+        );
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
 
+    /// Consumers that keep pace with each other free what both have read, so a build side
+    /// ten times the pool flows through without a spill file and without growing the pool.
+    #[tokio::test]
+    async fn broadcast_exec_consumers_in_step_release_memory_as_they_read() -> Result<()> {
+        use datafusion::execution::disk_manager::DiskManagerBuilder;
+
+        let (schema, batches) = numbered_batches(40);
+        let expected = values(&batches);
+        let limit = batches[0].get_array_memory_size() * 4;
+        let input = Arc::new(
+            MockExec::new_partitioned(
+                vec![batches.into_iter().map(Ok).collect()],
+                Arc::clone(&schema),
+            )
+            .with_delay_between_batches(Duration::from_millis(3)),
+        );
+        let broadcast = Arc::new(BroadcastExec::new(input, 2));
+        let task_ctx = task_ctx_with(limit, DiskManagerBuilder::default());
+        let pool = Arc::clone(task_ctx.memory_pool());
+
+        let mut s0 = broadcast.execute(0, task_ctx.clone())?;
+        let mut s1 = broadcast.execute(1, task_ctx)?;
+        let (mut got0, mut got1) = (vec![], vec![]);
+        loop {
+            let (a, b) = (s0.next().await, s1.next().await);
+            assert!(pool.reserved() <= limit);
+            match (a, b) {
+                (Some(a), Some(b)) => {
+                    got0.push(a?);
+                    got1.push(b?);
+                }
+                (None, None) => break,
+                _ => panic!("consumers ended at different batches"),
+            }
+        }
+        assert_eq!(values(&got0), expected);
+        assert_eq!(values(&got1), expected);
+        assert_eq!(spill_files(&broadcast), 0);
+        Ok(())
+    }
+
+    /// A consumer that is dropped without reading must not pin the queue: the other consumer
+    /// finishes and the pool is empty again.
+    #[tokio::test]
+    async fn broadcast_exec_a_dropped_consumer_does_not_hold_the_buffer() -> Result<()> {
+        use datafusion::execution::disk_manager::DiskManagerBuilder;
+
+        let (schema, batches) = numbered_batches(8);
+        let expected = values(&batches);
+        let limit = batches[0].get_array_memory_size() * 2;
+        let input = Arc::new(MockExec::new_partitioned(
+            vec![batches.into_iter().map(Ok).collect()],
+            Arc::clone(&schema),
+        ));
+        let broadcast = Arc::new(BroadcastExec::new(input, 2));
+        let task_ctx = task_ctx_with(limit, DiskManagerBuilder::default());
+        let pool = Arc::clone(task_ctx.memory_pool());
+
+        drop(broadcast.execute(0, task_ctx.clone())?);
+        let got =
+            datafusion::physical_plan::common::collect(broadcast.execute(1, task_ctx)?).await?;
+        assert_eq!(values(&got), expected);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    async fn first_error(
+        broadcast: &BroadcastExec,
+        task_ctx: Arc<TaskContext>,
+    ) -> (usize, DataFusionError) {
+        let mut stream = broadcast.execute(0, task_ctx).unwrap();
+        let mut rows = 0;
+        loop {
+            match stream.next().await {
+                Some(Ok(b)) => rows += b.num_rows(),
+                Some(Err(e)) => return (rows, e),
+                None => panic!("a broadcast that cannot hold its input must fail, not end cleanly"),
+            }
+        }
+    }
+
+    /// With no disk to spill to, the pool bound still holds: a build side larger than the pool
+    /// ends every consumer with ResourcesExhausted after the batches that fitted.
+    #[tokio::test]
+    async fn broadcast_exec_refuses_input_larger_than_the_pool_when_it_cannot_spill() -> Result<()>
+    {
+        use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+
+        let (schema, batches) = numbered_batches(3);
+        // The pool fits one batch but not two.
+        let limit = batches[0].get_array_memory_size() * 3 / 2;
+        let input = Arc::new(MockExec::new_partitioned(
+            vec![batches.into_iter().map(Ok).collect()],
+            Arc::clone(&schema),
+        ));
+        let broadcast = Arc::new(BroadcastExec::new(input, 2));
+        let task_ctx = task_ctx_with(
+            limit,
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        );
+
+        let (rows, err) = first_error(&broadcast, task_ctx.clone()).await;
+        assert!(
+            matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err}"
+        );
+        assert_eq!(rows, 1024);
+        // A late consumer replays the same prefix and then sees the same error.
+        let mut late = broadcast.execute(1, task_ctx.clone())?;
+        assert_eq!(late.next().await.unwrap()?.num_rows(), 1024);
+        assert!(late.next().await.unwrap().is_err());
+        assert!(task_ctx.memory_pool().reserved() <= limit);
+        Ok(())
+    }
+
+    /// The temp directory limit is the disk bound: past it the buffer refuses, it does not write
+    /// without limit.
+    #[tokio::test]
+    async fn broadcast_exec_refuses_when_the_spill_directory_is_full() -> Result<()> {
+        use datafusion::execution::disk_manager::DiskManagerBuilder;
+
+        let (schema, batches) = numbered_batches(32);
+        let limit = batches[0].get_array_memory_size();
+        let input = Arc::new(MockExec::new_partitioned(
+            vec![batches.into_iter().map(Ok).collect()],
+            Arc::clone(&schema),
+        ));
+        let broadcast = Arc::new(BroadcastExec::new(input, 2));
+        // Room for a few batches of spill, not for thirty.
+        let task_ctx = task_ctx_with(
+            limit,
+            DiskManagerBuilder::default().with_max_temp_directory_size(3 * 4096 + 1024),
+        );
+
+        let (rows, err) = first_error(&broadcast, task_ctx).await;
+        assert!(
+            matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err}"
+        );
+        assert!(rows < 32 * 1024, "the buffer must stop, read {rows} rows");
         Ok(())
     }
 }
