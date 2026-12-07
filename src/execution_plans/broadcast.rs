@@ -347,7 +347,7 @@ impl ClosingQueue {
         let Err(pool_err) = grown else {
             return Ok(Slot::Mem(batch, bytes));
         };
-        match spill.spill_record_batch_and_finish(&[batch.clone()], "BroadcastExec") {
+        match spill.spill_record_batch_and_finish(std::slice::from_ref(&batch), "BroadcastExec") {
             Ok(Some(file)) => Ok(Slot::Spilled(file)),
             // A batch with no rows writes no file; it holds nothing worth refusing.
             Ok(None) => Ok(Slot::Mem(batch, 0)),
