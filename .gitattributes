@@ -1,2 +1,6 @@
 *.parquet filter=lfs diff=lfs merge=lfs -text
 *.png filter=lfs diff=lfs merge=lfs -text
+
+# The VM checkouts run without git-lfs: a pointer file is "Corrupt footer" to every planner test (101 lib tests).
+# These 12 fixtures (7.4 MB) are committed as real files.
+testdata/** !filter !diff !merge binary
