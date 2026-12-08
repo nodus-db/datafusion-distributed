@@ -198,8 +198,21 @@ impl ExecutionPlan for DistributedLeafExec {
         plan.execute(partition, context)
     }
 
+    /// The metrics of the plan that ran. A task executes its own variant, so the variants hold the
+    /// counters of the work (rows, a leaf's own counters), and `original` holds none on a worker:
+    /// every variant's set is shipped, and only the variant that ran has any.
     fn metrics(&self) -> Option<MetricsSet> {
-        self.original.metrics()
+        let mut all = MetricsSet::new();
+        for plan in std::iter::once(&self.original).chain(
+            self.variants
+                .iter()
+                .filter(|variant| !Arc::ptr_eq(variant, &self.original)),
+        ) {
+            for metric in plan.metrics().iter().flat_map(|set| set.iter()) {
+                all.push(Arc::clone(metric));
+            }
+        }
+        Some(all)
     }
 
     fn statistics_from_inputs(
@@ -242,6 +255,30 @@ mod tests {
         })?;
 
         assert!(expression_count > 0);
+        Ok(())
+    }
+    /// A task runs its own variant, so the leaf reports what the variant counted, not only what
+    /// `original` did (which a worker never runs).
+    #[tokio::test]
+    async fn reports_the_metrics_of_the_variant_that_ran() -> Result<()> {
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::empty());
+        let empty: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
+        let ran: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(Arc::clone(&empty), 0, Some(1)));
+        let idle: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(Arc::clone(&empty), 0, Some(1)));
+        let leaf = DistributedLeafExec::try_new(empty, [Arc::clone(&idle), Arc::clone(&ran)])?;
+        assert_eq!(leaf.metrics().map(|set| set.iter().count()), Some(0));
+
+        let _ = ran.execute(0, Arc::new(TaskContext::default()))?;
+        let reported = leaf.metrics().expect("a leaf reports a set");
+        assert_eq!(
+            reported.iter().count(),
+            ran.metrics().expect("the variant ran").iter().count()
+        );
+        assert!(reported.output_rows().is_some());
         Ok(())
     }
 }
