@@ -303,13 +303,15 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
             // message leaves the queue, before it is decoded. The decoded batch is raw memory the
             // consumer holds until it pulls the next one (a compressible row is far wider decoded
             // than on the wire): reserve it, replacing the previous batch's bytes, so the exchange
-            // never holds a decoded row the pool did not admit. A pool that cannot reserve it ends
-            // the stream with the same typed `ResourcesExhausted` as the producer's admission.
+            // never holds a decoded row the pool did not admit. The size is what the batch's data
+            // takes ([`pinned_bytes`]), not `get_array_memory_size`: a decoded batch's buffers are
+            // slices of one message body, and that call charges each of them the whole body. A pool that
+            // cannot reserve it ends the stream with the same typed `ResourcesExhausted` as the producer's admission.
             let decoded =
                 MemoryConsumer::new("WorkerConnectionDecoded").register(ctx.memory_pool());
             let stream = stream.map(move |batch| {
                 let batch = batch?;
-                let bytes = batch.get_array_memory_size();
+                let bytes = pinned_bytes(&batch);
                 decoded.try_resize(bytes).map_err(|error| {
                     DataFusionError::ResourcesExhausted(format!(
                         "a decoded batch of {bytes} bytes from a worker's exchange cannot be held: \
@@ -811,5 +813,75 @@ mod tests {
         println!("expensive future: {}", expensive_time.value());
 
         assert!(expensive_time.value() > cheap_time.value());
+    }
+}
+
+/// The bytes the data of `batch` takes: each column's buffers counted over the range they cover.
+/// `RecordBatch::get_array_memory_size` charges every buffer its whole allocation, and the columns
+/// of a decoded Arrow IPC message are slices of the one message body, so a batch of `n` buffers is
+/// charged about `n` times the message (a one-row, three-buffer message of 262 554 bytes reported
+/// 787 224). A column that cannot be measured is charged its allocation.
+fn pinned_bytes(batch: &datafusion::arrow::array::RecordBatch) -> usize {
+    use datafusion::arrow::array::Array;
+    batch
+        .columns()
+        .iter()
+        .map(|column| {
+            column
+                .to_data()
+                .get_slice_memory_size()
+                .unwrap_or_else(|_| column.get_array_memory_size())
+        })
+        .sum()
+}
+
+#[cfg(test)]
+mod pinned_bytes_tests {
+    use super::pinned_bytes;
+    use arrow_flight::utils::flight_data_to_arrow_batch;
+    use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use datafusion::arrow::ipc::writer::{
+        DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions,
+    };
+    use std::sync::Arc;
+
+    /// A decoded one-row message of a wide string is charged about its size, not once per buffer.
+    #[test]
+    fn a_decoded_message_is_charged_its_size_not_once_per_buffer() {
+        let wide = "x".repeat(256 * 1024);
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+            (
+                "payload",
+                Arc::new(StringArray::from(vec![wide.as_str()])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let (_, encoded) = IpcDataGenerator::default()
+            .encode(
+                &batch,
+                &mut DictionaryTracker::new(false),
+                &IpcWriteOptions::default(),
+                &mut IpcWriteContext::default(),
+            )
+            .unwrap();
+        let message = arrow_flight::FlightData::from(encoded);
+        let decoded =
+            flight_data_to_arrow_batch(&message, batch.schema(), &std::collections::HashMap::new())
+                .unwrap();
+        let pinned = pinned_bytes(&decoded);
+        assert!(
+            pinned >= wide.len(),
+            "the row's bytes are charged: {pinned}"
+        );
+        assert!(
+            pinned <= message.data_body.len(),
+            "{pinned} bytes charged for a {} byte message body",
+            message.data_body.len()
+        );
+        assert!(
+            decoded.get_array_memory_size() > 2 * pinned,
+            "the whole-allocation count this replaces is not the multiple it was"
+        );
     }
 }
