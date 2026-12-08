@@ -867,8 +867,7 @@ mod pinned_bytes_tests {
             .unwrap();
         let message = arrow_flight::FlightData::from(encoded);
         let decoded =
-            flight_data_to_arrow_batch(&message, batch.schema(), &std::collections::HashMap::new())
-                .unwrap();
+            flight_data_to_arrow_batch(&message, batch.schema(), &Default::default()).unwrap();
         let pinned = pinned_bytes(&decoded);
         assert!(
             pinned >= wide.len(),
