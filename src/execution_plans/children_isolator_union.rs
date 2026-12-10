@@ -638,11 +638,13 @@ mod tests {
                 [des(10.0), des(1.0), des(1.0)],
                 3,
             )?);
-        let ev = |plan: &Arc<dyn ExecutionPlan>, task_count| RouteTasksEvent {
-            task_ctx: Arc::new(TaskContext::default()),
-            plan,
-            task_count,
-        };
+        fn ev(plan: &Arc<dyn ExecutionPlan>, task_count: usize) -> RouteTasksEvent<'_> {
+            RouteTasksEvent {
+                task_ctx: Arc::new(TaskContext::default()),
+                plan,
+                task_count,
+            }
+        }
         let child = |child_index, task_index, task_count| TaskChild {
             child_index,
             task_index,
