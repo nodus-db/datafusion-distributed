@@ -15,7 +15,7 @@ pub use desired_task_count::{
     TaskCountAnnotation,
 };
 pub(crate) use route_tasks::RouteTasksHandlers;
-pub use route_tasks::{RouteTasksEvent, RouteTasksEventResponse, RouteTasksHandler};
+pub use route_tasks::{RouteTasksEvent, RouteTasksEventResponse, RouteTasksHandler, TaskChild};
 pub(crate) use scale_up_leaf_node::ScaleUpLeafNodeHandlers;
 pub use scale_up_leaf_node::{
     ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse, ScaleUpLeafNodeHandler,

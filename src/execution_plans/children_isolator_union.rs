@@ -194,6 +194,23 @@ impl ChildrenIsolatorUnionExec {
         })
     }
 
+    /// Per task slot, the children it runs and which of their tasks (see
+    /// [`crate::RouteTasksEvent::task_children`]).
+    pub(crate) fn task_children(&self) -> Vec<Vec<crate::TaskChild>> {
+        self.task_idx_map
+            .iter()
+            .map(|slot| {
+                slot.iter()
+                    .map(|(child_index, ctx)| crate::TaskChild {
+                        child_index: *child_index,
+                        task_index: ctx.task_index,
+                        task_count: ctx.task_count,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     pub(crate) fn child_task_counts(&self) -> Vec<usize> {
         // Preserve the task assignment in task_idx_map and allow child plans to be
         // replaced and properties to be recomputed from these new children.
@@ -603,6 +620,46 @@ fn split_children(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The routing accessor reports the allocator's real slot map, including a child packed into
+    /// another slot (`[3,0,0]` allocated counts), and nothing for a stage without a union.
+    #[test]
+    fn route_tasks_event_reads_the_slot_map_from_the_stage_plan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{RouteTasksEvent, TaskChild};
+        use datafusion::arrow::datatypes::Schema;
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_plan::empty::EmptyExec;
+        let leaf =
+            || -> Arc<dyn ExecutionPlan> { Arc::new(EmptyExec::new(Arc::new(Schema::empty()))) };
+        let union: Arc<dyn ExecutionPlan> =
+            Arc::new(ChildrenIsolatorUnionExec::from_children_and_weights(
+                [leaf(), leaf(), leaf()],
+                [des(10.0), des(1.0), des(1.0)],
+                3,
+            )?);
+        let ev = |plan: &Arc<dyn ExecutionPlan>, task_count| RouteTasksEvent {
+            task_ctx: Arc::new(TaskContext::default()),
+            plan,
+            task_count,
+        };
+        let child = |child_index, task_index, task_count| TaskChild {
+            child_index,
+            task_index,
+            task_count,
+        };
+        assert_eq!(
+            ev(&union, 3).task_children(),
+            Some(vec![
+                vec![child(0, 0, 3), child(1, 0, 1)],
+                vec![child(0, 1, 3), child(2, 0, 1)],
+                vec![child(0, 2, 3)],
+            ])
+        );
+        let plain = leaf();
+        assert_eq!(ev(&plain, 1).task_children(), None);
+        Ok(())
+    }
 
     #[test]
     fn children_split_all_1_task() -> Result<(), Box<dyn std::error::Error>> {

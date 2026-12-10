@@ -21,6 +21,42 @@ pub struct RouteTasksEvent<'a> {
     pub task_count: usize,
 }
 
+/// One child plan a task slot of a stage runs, as decided by dfd's own sizing of the stage's
+/// `ChildrenIsolatorUnionExec`: this slot runs variant `task_index` of `task_count` of the child
+/// `child_index`. `task_count` is the ALLOCATED count (weights and `Maximum` caps already applied),
+/// never the desired one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskChild {
+    /// The child's position among the union's children.
+    pub child_index: usize,
+    /// Which of the child's tasks this slot runs.
+    pub task_index: usize,
+    /// How many tasks the child was allocated.
+    pub task_count: usize,
+}
+
+impl RouteTasksEvent<'_> {
+    /// For a stage whose head contains a `ChildrenIsolatorUnionExec`: for every task slot (index =
+    /// task index of the stage), the children it runs and which of their tasks. A slot can run
+    /// several children (a child whose share rounds to zero is packed into another slot), so the
+    /// slot -> child map is NOT contiguous equal runs; routing that pins a child's tasks to
+    /// workers must read it from here. `None` when the stage has no such union (a plain leaf:
+    /// slot `i` is task `i`).
+    pub fn task_children(&self) -> Option<Vec<Vec<TaskChild>>> {
+        use crate::execution_plans::ChildrenIsolatorUnionExec;
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        let mut found = None;
+        let _ = self.plan.apply(|node| {
+            if let Some(union) = node.as_any().downcast_ref::<ChildrenIsolatorUnionExec>() {
+                found = Some(union.task_children());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        found
+    }
+}
+
 /// Worker assignments returned by a [`RouteTasksHandler`].
 pub struct RouteTasksEventResponse {
     /// One worker URL per task, ordered by task index.
