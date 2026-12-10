@@ -47,7 +47,7 @@ impl RouteTasksEvent<'_> {
         use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
         let mut found = None;
         let _ = self.plan.apply(|node| {
-            if let Some(union) = node.as_any().downcast_ref::<ChildrenIsolatorUnionExec>() {
+            if let Some(union) = node.downcast_ref::<ChildrenIsolatorUnionExec>() {
                 found = Some(union.task_children());
                 return Ok(TreeNodeRecursion::Stop);
             }
