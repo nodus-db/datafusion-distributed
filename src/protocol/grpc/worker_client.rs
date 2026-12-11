@@ -738,6 +738,42 @@ impl<O, F: Future<Output = O>> Future for ElapsedComputeFuture<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_keys_attempt_round_trips_and_an_absent_attempt_decodes_as_zero() {
+        use prost::Message;
+        let with_attempt = TaskKey {
+            query_id: Uuid::nil(),
+            stage_id: 2,
+            task_number: 3,
+            attempt: 1,
+        };
+        let bytes_attempt_one = encode_task_key(with_attempt).encode_to_vec();
+        let back =
+            pb::TaskKey::decode(bytes_attempt_one.as_slice()).expect("a TaskKey round-trips");
+        assert_eq!(
+            back.attempt, 1,
+            "attempt 1 must be on the wire and read back"
+        );
+        assert_eq!(back.task_number, 3);
+
+        // An attempt of 0 is prost's default, so it is not written: the decode below exercises a
+        // peer that predates the field, which must be read as attempt 0, not as a missing task.
+        let first = TaskKey {
+            attempt: 0,
+            ..with_attempt
+        };
+        let bytes_first = encode_task_key(first).encode_to_vec();
+        assert_eq!(
+            bytes_first.len() + 2,
+            bytes_attempt_one.len(),
+            "tag 4 costs exactly one tag byte plus one varint byte for attempt 1"
+        );
+        let back = pb::TaskKey::decode(bytes_first.as_slice())
+            .expect("a first-attempt TaskKey round-trips");
+        assert_eq!(back.attempt, 0, "an absent attempt must decode as 0");
+        assert_eq!(back.task_number, 3);
+    }
     use futures::StreamExt;
     use futures::stream::unfold;
 
