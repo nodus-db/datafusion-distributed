@@ -743,7 +743,7 @@ mod tests {
     fn a_task_keys_attempt_round_trips_and_an_absent_attempt_decodes_as_zero() {
         use prost::Message;
         let with_attempt = TaskKey {
-            query_id: Uuid::nil(),
+            query_id: uuid::Uuid::nil(),
             stage_id: 2,
             task_number: 3,
             attempt: 1,
