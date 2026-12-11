@@ -62,6 +62,11 @@ pub struct TaskKey {
     pub stage_id: usize,
     /// The task number within the stage.
     pub task_number: usize,
+    /// Dispatch attempt of this task: `0` is the first dispatch, `a + 1` a re-dispatch of the same
+    /// `(query, stage, task)` after a worker loss. The plan bytes and fragment assignment of every
+    /// attempt are byte-identical; only the worker holding it (and the answer to a stale pull)
+    /// differ.
+    pub attempt: u32,
 }
 
 pub struct WorkUnitFeedDeclaration {

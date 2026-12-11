@@ -98,6 +98,7 @@ impl DistributedExec {
                         query_id: stage.query_id(),
                         stage_id: stage.num(),
                         task_number: i,
+                        attempt: 0,
                     });
                 }
             }

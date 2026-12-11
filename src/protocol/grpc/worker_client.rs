@@ -520,6 +520,7 @@ fn encode_task_key(task_key: TaskKey) -> pb::TaskKey {
         query_id: serialize_uuid(&task_key.query_id),
         stage_id: task_key.stage_id as u64,
         task_number: task_key.task_number as u64,
+        attempt: task_key.attempt,
     }
 }
 

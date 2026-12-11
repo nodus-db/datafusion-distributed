@@ -145,6 +145,7 @@ impl<'a> StageCoordinator<'a> {
             query_id: self.query_id,
             stage_id: self.stage_id,
             task_number: task_i,
+            attempt: 0,
         };
 
         // The plan send's latency counts from here, so it includes a remote plan's encoding.
@@ -242,6 +243,7 @@ impl<'a> StageCoordinator<'a> {
             query_id: self.query_id,
             stage_id: self.stage_id,
             task_number: task_i,
+            attempt: 0,
         };
         let task_metrics = self.metrics_store.clone();
         let (load_info_tx, load_info_rx) = tokio::sync::mpsc::unbounded_channel();

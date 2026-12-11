@@ -177,6 +177,9 @@ message TaskKey {
   uint64 stage_id = 2;
   // The task number within the stage.
   uint64 task_number = 3;
+  // Dispatch attempt of this task; 0 is the first dispatch, 1 the first re-dispatch after a
+  // worker loss. Absent on the wire decodes as 0.
+  uint32 attempt = 4;
 }
 
 // Messages from https://github.com/apache/arrow/blob/main/format/Flight.proto. These

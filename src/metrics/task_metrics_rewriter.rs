@@ -232,6 +232,7 @@ pub fn stage_metrics_rewriter(
             query_id: stage.query_id,
             stage_id: stage.num,
             task_number: task_id,
+            attempt: 0,
         };
         let Some(task_metrics) = metrics_collection.get(&task_key) else {
             return internal_err!(
@@ -457,6 +458,7 @@ mod tests {
                 query_id: stage.query_id,
                 stage_id: stage.num,
                 task_number: task_id,
+                attempt: 0,
             };
             let metrics = (0..count_plan_nodes_up_to_network_boundary(&plan))
                 .map(|node_id| {
@@ -501,6 +503,7 @@ mod tests {
                         query_id: stage.query_id,
                         stage_id: stage.num,
                         task_number: task_id,
+                        attempt: 0,
                     })
                     .unwrap()
                     .pre_order_plan_metrics[node_id]

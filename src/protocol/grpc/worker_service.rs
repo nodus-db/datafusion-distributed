@@ -354,6 +354,7 @@ fn decode_task_key(task_key: pb::TaskKey) -> Result<TaskKey, Status> {
         query_id: deserialize_uuid(&task_key.query_id).map_err(datafusion_error_to_tonic_status)?,
         stage_id: task_key.stage_id as usize,
         task_number: task_key.task_number as usize,
+        attempt: task_key.attempt,
     })
 }
 

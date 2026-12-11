@@ -232,6 +232,10 @@ pub struct TaskKey {
     /// The task number within the stage.
     #[prost(uint64, tag = "3")]
     pub task_number: u64,
+    /// Dispatch attempt of this task; 0 is the first dispatch, 1 the first re-dispatch after a
+    /// worker loss. Absent on the wire decodes as 0.
+    #[prost(uint32, tag = "4")]
+    pub attempt: u32,
 }
 /// FlightAppMetadata represents all types of app_metadata which we use in the distributed execution.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]

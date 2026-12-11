@@ -444,6 +444,7 @@ fn gather_stage_header_metrics(stage: &Stage, metrics_store: &MetricsStore) -> M
         query_id: stage.query_id(),
         stage_id: stage.num(),
         task_number: 0,
+        attempt: 0,
     };
     let mut all_metrics = stage.metrics();
     while let Some(metrics_set) = metrics_store.get(&task_key).map(|v| v.task_metrics) {
